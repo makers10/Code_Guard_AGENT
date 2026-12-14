@@ -1,3 +1,4 @@
+import http.client
 import io
 import json
 import os
@@ -234,6 +235,21 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(res2.status, "error")
         self.assertIn("503", res2.error or "")
 
+    def test_incomplete_read_returns_error_status_without_raising(self) -> None:
+        truncated_resp = MagicMock()
+        truncated_resp.read.side_effect = http.client.IncompleteRead(b"partial")
+        truncated_resp.__enter__.return_value = truncated_resp
+        truncated_resp.__exit__.return_value = False
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-valid-key-123456"}, clear=True):
+            with patch(
+                "ai_code_guard.providers.urllib.request.urlopen",
+                return_value=truncated_resp,
+            ):
+                res = call_provider("openai", "hello")
+        self.assertEqual(res.status, "error")
+        self.assertIn("IncompleteRead", res.error or "")
+
 
 class TestReviewer(unittest.TestCase):
     def test_redact_secrets_masks_common_patterns_without_breaking_code(self) -> None:
@@ -385,6 +401,86 @@ class TestReviewer(unittest.TestCase):
         self.assertTrue(len(res.inspection["checks"]) >= 1)
         self.assertTrue(res.inspection["checks"][0]["passed"])
         self.assertIsNotNone(res.host_instructions)
+
+    def test_redacts_pem_key_spanning_patch_truncation_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # Each line gets a '+' prefix in the synthetic diff (7 chars/line);
+            # 8550 lines (~59,850 chars + 94-char header = 59,944) puts the PEM block across 60,000.
+            prefix = "x = 1\n" * 8550
+            pem_secret_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQSecretBodyLine123"
+            content = (
+                f"{prefix}"
+                "-----BEGIN PRIVATE KEY-----\n"
+                f"{pem_secret_line}\n"
+                "-----END PRIVATE KEY-----\n"
+            )
+            (repo / "key_leak.py").write_text(content, encoding="utf-8")
+            captured_prompts: list[str] = []
+
+            def fake_urlopen(req, timeout=45):
+                body = json.loads(req.data.decode("utf-8"))
+                captured_prompts.append(body["messages"][0]["content"])
+                return _mock_http_response(
+                    {"choices": [{"message": {"content": "Verified OK"}}]}
+                )
+
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-openai-test-123456"}, clear=True):
+                with patch(
+                    "ai_code_guard.providers.urllib.request.urlopen",
+                    side_effect=fake_urlopen,
+                ):
+                    res = cross_check_review(
+                        repo,
+                        target="working",
+                        models=["openai"],
+                        run_checks=False,
+                        do_redact=True,
+                    )
+
+        self.assertEqual(res.mode, "multi-model")
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertNotIn("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQSecretBodyLine123", captured_prompts[0])
+        self.assertIn("[REDACTED PRIVATE KEY]", captured_prompts[0])
+
+    def test_dotenv_keys_do_not_leak_across_sequential_repo_reviews(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            repo_a = Path(tmp_a)
+            repo_b = Path(tmp_b)
+            (repo_a / ".env").write_text(
+                "OPENAI_API_KEY=sk-repo-a-secret-1234567890\n",
+                encoding="utf-8",
+            )
+            (repo_a / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (repo_b / "b.py").write_text("y = 2\n", encoding="utf-8")
+
+            seen_auth_headers: list[str] = []
+
+            def fake_urlopen(req, timeout=45):
+                seen_auth_headers.append(req.get_header("Authorization") or "")
+                return _mock_http_response(
+                    {"choices": [{"message": {"content": "Verified OK"}}]}
+                )
+
+            with patch.dict(os.environ, {}, clear=True):
+                with patch(
+                    "ai_code_guard.providers.urllib.request.urlopen",
+                    side_effect=fake_urlopen,
+                ):
+                    res_a = cross_check_review(
+                        repo_a, target="working", models=["openai"], run_checks=False
+                    )
+                    res_b = cross_check_review(
+                        repo_b, target="working", models=["openai"], run_checks=False
+                    )
+                    env_snapshot = dict(os.environ)
+
+        self.assertEqual(res_a.mode, "multi-model")
+        self.assertEqual(res_a.provider_results[0].status, "ok")
+        self.assertEqual(res_b.mode, "local-only")
+        self.assertEqual(res_b.provider_results[0].status, "skipped (missing key)")
+        self.assertEqual(len(seen_auth_headers), 1)
+        self.assertNotIn("OPENAI_API_KEY", env_snapshot)
 
 
 if __name__ == "__main__":

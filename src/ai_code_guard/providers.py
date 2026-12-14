@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -87,16 +89,17 @@ def _scrub_error(message: str, api_key: str = "") -> str:
     return sanitized
 
 
-def load_env_file(env_path: Path) -> None:
-    """Load key=value pairs from a .env file without overwriting existing os.environ keys."""
+def parse_env_file(env_path: Path) -> dict[str, str]:
+    """Parse key=value pairs from a .env file without mutating os.environ."""
     path = Path(env_path)
     if not path.is_file():
-        return
+        return {}
     try:
         raw_text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return
+        return {}
 
+    parsed: dict[str, str] = {}
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -112,8 +115,14 @@ def load_env_file(env_path: Path) -> None:
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
             val = val[1:-1]
-        if key not in os.environ:
-            os.environ[key] = val
+        parsed[key] = val
+    return parsed
+
+
+def load_env_file(env_path: Path) -> None:
+    """Load key=value pairs from a .env file without overwriting existing os.environ keys."""
+    for key, val in parse_env_file(env_path).items():
+        os.environ.setdefault(key, val)
 
 
 def _build_gemini_request(api_key: str, model: str, prompt: str) -> tuple[str, dict[str, str], dict]:
@@ -252,11 +261,20 @@ def _post_json(url: str, headers: dict[str, str], payload: dict, timeout_sec: in
     return parsed
 
 
+def _resolve_env(name: str, env_overrides: Mapping[str, str] | None) -> str:
+    if name in os.environ:
+        return os.environ[name].strip()
+    if env_overrides and name in env_overrides:
+        return env_overrides[name].strip()
+    return ""
+
+
 def call_provider(
     provider: str,
     prompt: str,
     model: str | None = None,
     timeout_sec: int = 45,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> ProviderResponse:
     """Call a configured LLM provider over HTTPS using stdlib urllib without raising."""
     key = provider.strip().lower()
@@ -272,10 +290,10 @@ def call_provider(
 
     resolved_model = (
         (model or "").strip()
-        or os.environ.get(spec.model_env, "").strip()
+        or _resolve_env(spec.model_env, env_overrides)
         or spec.default_model
     )
-    api_key = os.environ.get(spec.api_key_env, "").strip()
+    api_key = _resolve_env(spec.api_key_env, env_overrides)
     if not api_key:
         return ProviderResponse(
             provider=key,
@@ -315,7 +333,14 @@ def call_provider(
             content="",
             error=_scrub_error(msg, api_key),
         )
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        json.JSONDecodeError,
+        OSError,
+        ValueError,
+    ) as exc:
         return ProviderResponse(
             provider=key,
             model=resolved_model,

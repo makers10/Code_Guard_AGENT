@@ -11,7 +11,7 @@ from ai_code_guard.diff_collector import collect_diff
 from ai_code_guard.providers import (
     ProviderResponse,
     call_provider,
-    load_env_file,
+    parse_env_file,
     redact_secrets,
 )
 
@@ -67,7 +67,11 @@ def _format_section_lines(items: list[str], empty_label: str) -> str:
     return "\n".join(items) if items else f"- {empty_label}"
 
 
-def build_review_prompt(inspection: dict, context_notes: str = "") -> str:
+def build_review_prompt(
+    inspection: dict,
+    context_notes: str = "",
+    do_redact: bool = False,
+) -> str:
     """Build a structured review prompt enforcing Correctness, Complexity, and Verified OK."""
     file_lines = [
         f"- {f.get('path', '')} ({f.get('status', '?')})"
@@ -99,6 +103,8 @@ def build_review_prompt(inspection: dict, context_notes: str = "") -> str:
     ]
 
     raw_patch = str(inspection.get("raw_patch", "") or "")
+    if do_redact:
+        raw_patch = redact_secrets(raw_patch)
     if len(raw_patch) > _MAX_PROMPT_PATCH_CHARS:
         raw_patch = raw_patch[:_MAX_PROMPT_PATCH_CHARS] + "\n... [diff truncated]"
     if not raw_patch.strip():
@@ -144,7 +150,8 @@ def build_review_prompt(inspection: dict, context_notes: str = "") -> str:
             "   - Summarize changed files/logic that are sound, concise, and free of bloat.",
         ]
     )
-    return "\n".join(sections)
+    prompt = "\n".join(sections)
+    return redact_secrets(prompt) if do_redact else prompt
 
 
 def _parse_model_spec(spec: str) -> tuple[str, str | None]:
@@ -164,7 +171,7 @@ def cross_check_review(
 ) -> CrossCheckResult:
     """Inspect local changes and optionally fan out a redacted review prompt to models."""
     resolved_repo = Path(repo_path).resolve()
-    load_env_file(resolved_repo / ".env")
+    dotenv_overrides = parse_env_file(resolved_repo / ".env")
 
     inspection = inspect_changes(resolved_repo, target=target, run_checks=run_checks)
     requested = [
@@ -180,19 +187,33 @@ def cross_check_review(
             host_instructions=_LOCAL_ONLY_INSTRUCTIONS,
         )
 
-    prompt = build_review_prompt(inspection, context_notes=context_notes)
-    if do_redact:
-        prompt = redact_secrets(prompt)
+    prompt = build_review_prompt(
+        inspection,
+        context_notes=context_notes,
+        do_redact=do_redact,
+    )
 
     parsed_specs = [_parse_model_spec(item) for item in requested]
     if len(parsed_specs) == 1:
         provider, model_override = parsed_specs[0]
-        provider_results = [call_provider(provider, prompt, model=model_override)]
+        provider_results = [
+            call_provider(
+                provider,
+                prompt,
+                model=model_override,
+                env_overrides=dotenv_overrides,
+            )
+        ]
     else:
         with ThreadPoolExecutor(max_workers=len(parsed_specs)) as pool:
             provider_results = list(
                 pool.map(
-                    lambda spec: call_provider(spec[0], prompt, model=spec[1]),
+                    lambda spec: call_provider(
+                        spec[0],
+                        prompt,
+                        model=spec[1],
+                        env_overrides=dotenv_overrides,
+                    ),
                     parsed_specs,
                 )
             )
