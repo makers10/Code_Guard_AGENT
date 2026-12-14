@@ -274,6 +274,68 @@ class TestBackup(unittest.TestCase):
             )
             self.assertEqual((repo / "img.bin").read_bytes(), raw_bytes)
 
+    def test_subdirectory_of_git_repo_captures_and_restores_correct_head_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            monorepo = Path(tmp) / "monorepo"
+            monorepo.mkdir()
+            _init_git_repo(monorepo)
+
+            root_mod = monorepo / "mod.py"
+            app_dir = monorepo / "packages" / "app"
+            app_dir.mkdir(parents=True)
+            app_mod = app_dir / "mod.py"
+
+            root_mod.write_text("ROOT_MOD = 'root-v1'\n", encoding="utf-8")
+            app_mod.write_text("APP_MOD = 'app-v1'\n", encoding="utf-8")
+            _run_git(monorepo, "add", ".")
+            _run_git(monorepo, "commit", "-m", "initial monorepo")
+
+            # AI edits packages/app/mod.py
+            app_mod.write_text("APP_MOD = 'app-v2-bloated'\n", encoding="utf-8")
+
+            rec = create_backup_record(
+                app_dir,
+                ["mod.py"],
+                summary="Revert app mod bloat",
+                why="Unnecessary edit in package subdir",
+            )
+            self.assertEqual(
+                (Path(rec.backup_dir) / "original" / "mod.py").read_text(encoding="utf-8"),
+                "APP_MOD = 'app-v1'\n",
+            )
+            res = restore_backup(app_dir, rec.backup_id, target_stage="original", safety_backup=False)
+            self.assertTrue(app_mod.exists())
+            self.assertEqual(app_mod.read_text(encoding="utf-8"), "APP_MOD = 'app-v1'\n")
+            self.assertEqual(res.restored_files, ["mod.py"])
+            self.assertEqual(res.removed_untracked_files, [])
+
+    def test_crlf_file_patch_does_not_corrupt_line_endings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            target = repo / "crlf.py"
+            target.write_bytes(b"line1 = 1\r\nline2 = 2\r\n")
+
+            rec_before = create_backup_record(
+                repo,
+                ["crlf.py"],
+                summary="Update CRLF file",
+                why="Preserve clean patch line endings",
+                phase="before",
+            )
+            target.write_bytes(b"line1 = 1\r\nline2 = 99\r\n")
+            rec = create_backup_record(
+                repo,
+                ["crlf.py"],
+                summary="Update CRLF file",
+                why="Preserve clean patch line endings",
+                phase="after",
+                backup_id=rec_before.backup_id,
+            )
+            patch_bytes = Path(rec.patch_path).read_bytes()
+            self.assertNotIn(b"\r\r\n", patch_bytes)
+            self.assertIn(b"-line2 = 2", patch_bytes)
+            self.assertIn(b"+line2 = 99", patch_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

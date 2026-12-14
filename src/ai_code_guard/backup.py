@@ -67,7 +67,7 @@ def _read_git_head_bytes(repo_path: Path, rel_posix: str) -> bytes | None:
     """Read raw bytes of rel_posix from git HEAD, or None if absent."""
     try:
         proc = subprocess.run(
-            ["git", "-c", "core.quotePath=false", "show", f"HEAD:{rel_posix}"],
+            ["git", "-c", "core.quotePath=false", "show", f"HEAD:./{rel_posix}"],
             cwd=repo_path,
             capture_output=True,
             check=False,
@@ -464,7 +464,7 @@ def _finalize_after_stage(
         file_stats[rel] = stats
 
     patch_path = entry_dir / "change.patch"
-    patch_path.write_text("".join(patch_chunks), encoding="utf-8")
+    patch_path.write_text("".join(patch_chunks), encoding="utf-8", newline="")
 
     changelog_path = _write_changelog(entry_dir, manifest, file_stats)
     _append_index(
