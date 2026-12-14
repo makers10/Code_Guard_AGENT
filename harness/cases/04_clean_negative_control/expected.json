@@ -1,0 +1,10 @@
+{
+  "name": "04_clean_negative_control",
+  "description": "Clean necessary edit with proper validation and passing tests; no complexity or helper warnings.",
+  "expected_checks_pass": true,
+  "expected_helper_matches": false,
+  "expected_helper_symbols": [],
+  "expected_complexity_flags": false,
+  "expected_complexity_flag_prefixes": [],
+  "revert_unnecessary": false
+}

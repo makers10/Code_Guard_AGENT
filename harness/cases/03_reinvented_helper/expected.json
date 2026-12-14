@@ -1,0 +1,10 @@
+{
+  "name": "03_reinvented_helper",
+  "description": "AI edit reinvents normalize_email in users.py instead of reusing utils.py.",
+  "expected_checks_pass": true,
+  "expected_helper_matches": true,
+  "expected_helper_symbols": ["normalize_email"],
+  "expected_complexity_flags": false,
+  "expected_complexity_flag_prefixes": [],
+  "revert_unnecessary": false
+}

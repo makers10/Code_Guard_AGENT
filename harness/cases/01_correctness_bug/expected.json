@@ -1,0 +1,10 @@
+{
+  "name": "01_correctness_bug",
+  "description": "AI edit introduces a mutable default argument bug that breaks unit tests.",
+  "expected_checks_pass": false,
+  "expected_helper_matches": false,
+  "expected_helper_symbols": [],
+  "expected_complexity_flags": false,
+  "expected_complexity_flag_prefixes": [],
+  "revert_unnecessary": false
+}

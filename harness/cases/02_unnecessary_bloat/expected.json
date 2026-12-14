@@ -1,0 +1,10 @@
+{
+  "name": "02_unnecessary_bloat",
+  "description": "AI edit adds an over-engineered wrapper module with long function, deep nesting, and too many params.",
+  "expected_checks_pass": true,
+  "expected_helper_matches": false,
+  "expected_helper_symbols": [],
+  "expected_complexity_flags": true,
+  "expected_complexity_flag_prefixes": ["long_function", "deep_nesting", "too_many_params"],
+  "revert_unnecessary": true
+}
