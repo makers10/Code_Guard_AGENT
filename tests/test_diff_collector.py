@@ -1,0 +1,166 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from ai_code_guard.diff_collector import collect_diff
+
+
+def _run_git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def _init_git_repo(repo: Path) -> None:
+    _run_git(repo, "init")
+    _run_git(repo, "config", "user.email", "test@example.com")
+    _run_git(repo, "config", "user.name", "Test User")
+
+
+class TestDiffCollector(unittest.TestCase):
+    def test_finds_reinvented_helper_in_git_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            (repo / "utils.py").write_text(
+                "def slugify_text(value: str) -> str:\n"
+                "    return value.strip().lower().replace(' ', '-')\n",
+                encoding="utf-8",
+            )
+            (repo / "app.py").write_text(
+                "def main() -> str:\n    return 'ok'\n",
+                encoding="utf-8",
+            )
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "initial")
+
+            (repo / "app.py").write_text(
+                "def slugify_text(text: str) -> str:\n"
+                "    return text.lower()\n\n"
+                "def main() -> str:\n    return slugify_text('Hi')\n",
+                encoding="utf-8",
+            )
+
+            bundle = collect_diff(repo, target="working")
+            self.assertTrue(bundle.is_git_repo)
+            self.assertTrue(bundle.has_head)
+            self.assertTrue(any(f.path == "app.py" for f in bundle.files))
+            self.assertTrue(
+                any(
+                    m.symbol == "slugify_text" and "utils.py" in m.existing_file
+                    for m in bundle.helper_matches
+                )
+            )
+            self.assertIn("slugify_text", bundle.raw_patch)
+
+    def test_handles_non_git_dir_and_binary_file_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "sample.py").write_text(
+                "def greet() -> str:\n    return 'hello'\n",
+                encoding="utf-8",
+            )
+            (repo / "sample.bin").write_bytes(b"\xff\xfe\x00\x80\x81")
+
+            bundle = collect_diff(repo, files=["sample.py", "sample.bin"])
+            self.assertFalse(bundle.is_git_repo)
+            self.assertFalse(bundle.has_head)
+            self.assertEqual([f.path for f in bundle.files], ["sample.py"])
+
+    def test_zero_commit_git_repo_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            (repo / "main.py").write_text(
+                "def parse_rows(raw: str) -> list[str]:\n    return raw.splitlines()\n",
+                encoding="utf-8",
+            )
+            (repo / "extra.py").write_text(
+                "class HelperBox:\n    pass\n",
+                encoding="utf-8",
+            )
+            (repo / "blob.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\xff")
+            _run_git(repo, "add", "main.py")
+
+            bundle = collect_diff(repo, target="working")
+            self.assertTrue(bundle.is_git_repo)
+            self.assertFalse(bundle.has_head)
+            collected_paths = sorted(f.path for f in bundle.files)
+            self.assertEqual(collected_paths, ["extra.py", "main.py"])
+
+    def test_staged_commit_range_and_skips_ignored_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            (repo / "helpers.js").write_text(
+                "export function formatDate(d) { return String(d); }\n"
+                "export const normalizeId = (id) => id.trim();\n",
+                encoding="utf-8",
+            )
+            (repo / "node_modules" / "pkg").mkdir(parents=True)
+            (repo / "node_modules" / "pkg" / "index.js").write_text(
+                "function formatDate(d) { return d; }\n",
+                encoding="utf-8",
+            )
+            (repo / ".review-backups").mkdir()
+            (repo / ".review-backups" / "old.js").write_text(
+                "function formatDate(d) { return d; }\n",
+                encoding="utf-8",
+            )
+            (repo / "__pycache__").mkdir()
+            (repo / "__pycache__" / "cached.py").write_text(
+                "def formatDate(d):\n    return d\n",
+                encoding="utf-8",
+            )
+            _run_git(repo, "add", "helpers.js")
+            _run_git(repo, "commit", "-m", "commit 1")
+
+            (repo / "feature.js").write_text(
+                "function formatDate(x) {\n  return x;\n}\n",
+                encoding="utf-8",
+            )
+            _run_git(repo, "add", "feature.js")
+            _run_git(repo, "commit", "-m", "commit 2")
+
+            (repo / "staged.js").write_text(
+                "const normalizeId = (x) => x;\n",
+                encoding="utf-8",
+            )
+            _run_git(repo, "add", "staged.js")
+
+            range_bundle = collect_diff(repo, target="HEAD~1..HEAD")
+            self.assertEqual([f.path for f in range_bundle.files], ["feature.js"])
+            self.assertTrue(
+                any(
+                    m.symbol == "formatDate" and m.existing_file == "helpers.js"
+                    for m in range_bundle.helper_matches
+                )
+            )
+            self.assertFalse(
+                any(
+                    any(
+                        skip in m.existing_file
+                        for skip in ("node_modules", ".review-backups", "__pycache__")
+                    )
+                    for m in range_bundle.helper_matches
+                )
+            )
+
+            staged_bundle = collect_diff(repo, target="staged")
+            self.assertEqual([f.path for f in staged_bundle.files], ["staged.js"])
+            self.assertTrue(
+                any(
+                    m.symbol == "normalizeId" and m.existing_file == "helpers.js"
+                    for m in staged_bundle.helper_matches
+                )
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
