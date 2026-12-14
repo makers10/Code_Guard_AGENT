@@ -268,6 +268,21 @@ def _resolve_env(name: str, env_overrides: Mapping[str, str] | None) -> str:
     return ""
 
 
+def _format_http_error(exc: urllib.error.HTTPError, api_key: str) -> str:
+    detail = ""
+    if getattr(exc, "fp", None) is not None:
+        try:
+            err_body = exc.read()
+            if err_body:
+                detail = err_body.decode("utf-8", errors="replace")
+        except (OSError, AttributeError, ValueError, http.client.HTTPException):
+            detail = ""
+    msg = f"HTTP {exc.code} {exc.reason}".strip()
+    if detail:
+        msg = f"{msg}: {detail}"
+    return _scrub_error(msg, api_key)
+
+
 def call_provider(
     provider: str,
     prompt: str,
@@ -305,32 +320,20 @@ def call_provider(
     url, headers, payload = spec.build_request(api_key, resolved_model, prompt)
     try:
         data = _post_json(url, headers, payload, timeout_sec)
-        text = spec.parse_response(data)
         return ProviderResponse(
             provider=key,
             model=resolved_model,
             status="ok",
-            content=text,
+            content=spec.parse_response(data),
             error=None,
         )
     except urllib.error.HTTPError as exc:
-        detail = ""
-        if getattr(exc, "fp", None) is not None:
-            try:
-                err_body = exc.read()
-                if err_body:
-                    detail = err_body.decode("utf-8", errors="replace")
-            except (OSError, AttributeError, ValueError, http.client.HTTPException):
-                detail = ""
-        msg = f"HTTP {exc.code} {exc.reason}".strip()
-        if detail:
-            msg = f"{msg}: {detail}"
         return ProviderResponse(
             provider=key,
             model=resolved_model,
             status="error",
             content="",
-            error=_scrub_error(msg, api_key),
+            error=_format_http_error(exc, api_key),
         )
     except (
         urllib.error.URLError,

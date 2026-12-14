@@ -501,6 +501,60 @@ def _load_manifest(entry_dir: Path) -> dict[str, object]:
     return json.loads(manifest_path.read_text(encoding="utf-8"))
 
 
+def _complete_after_phase(
+    resolved_repo: Path,
+    backup_root: Path,
+    rel_files: list[str],
+    summary: str,
+    why: str,
+    model_used: str,
+    timestamp: str,
+    backup_id: str | None,
+) -> BackupRecord:
+    if backup_id is None:
+        raise ValueError("backup_id is required when phase='after'")
+    entry_dir = _resolve_entry_dir(backup_root, backup_id)
+    if not entry_dir.is_dir():
+        raise FileNotFoundError(f"Backup directory not found: {entry_dir}")
+    manifest = _load_manifest(entry_dir)
+    existing_paths = {str(item["path"]) for item in manifest.get("files", [])}  # type: ignore[union-attr]
+    manifest_files: list[dict[str, object]] = list(manifest.get("files", []))  # type: ignore[arg-type]
+    missing_paths = [rel for rel in rel_files if rel not in existing_paths]
+    if missing_paths:
+        use_git_head = False
+        if manifest.get("capture_git_head"):
+            is_git_repo, has_head = _detect_git_state(resolved_repo)
+            use_git_head = is_git_repo and has_head
+        original_dir = entry_dir / "original"
+        for rel in missing_paths:
+            manifest_files.append(
+                _build_git_head_or_new_entry(
+                    resolved_repo,
+                    original_dir,
+                    rel,
+                    existed_pre_cleanup=False,
+                    use_git_head=use_git_head,
+                )
+            )
+    manifest["files"] = manifest_files
+    manifest["summary"] = summary
+    manifest["why"] = why
+    manifest["model_used"] = model_used
+    manifest["timestamp"] = timestamp
+    manifest["phase"] = "complete"
+    changelog_path, patch_path = _finalize_after_stage(
+        resolved_repo, backup_root, entry_dir, manifest
+    )
+    (entry_dir / "MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return BackupRecord(
+        backup_id=str(manifest["backup_id"]),
+        backup_dir=str(entry_dir),
+        changelog_path=str(changelog_path),
+        patch_path=str(patch_path),
+        files=[str(item["path"]) for item in manifest_files],
+    )
+
+
 def create_backup_record(
     repo_path: Path,
     files: list[str],
@@ -522,52 +576,10 @@ def create_backup_record(
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if phase == "after":
-        if backup_id is None:
-            raise ValueError("backup_id is required when phase='after'")
-        entry_dir = _resolve_entry_dir(backup_root, backup_id)
-        if not entry_dir.is_dir():
-            raise FileNotFoundError(f"Backup directory not found: {entry_dir}")
-        manifest = _load_manifest(entry_dir)
-        existing_paths = {str(item["path"]) for item in manifest.get("files", [])}  # type: ignore[union-attr]
-        manifest_files: list[dict[str, object]] = list(manifest.get("files", []))  # type: ignore[arg-type]
-        missing_paths = [rel for rel in rel_files if rel not in existing_paths]
-        if missing_paths:
-            use_git_head = False
-            if manifest.get("capture_git_head"):
-                is_git_repo, has_head = _detect_git_state(resolved_repo)
-                use_git_head = is_git_repo and has_head
-            original_dir = entry_dir / "original"
-            for rel in missing_paths:
-                manifest_files.append(
-                    _build_git_head_or_new_entry(
-                        resolved_repo,
-                        original_dir,
-                        rel,
-                        existed_pre_cleanup=False,
-                        use_git_head=use_git_head,
-                    )
-                )
-        manifest["files"] = manifest_files
-        manifest["summary"] = summary
-        manifest["why"] = why
-        manifest["model_used"] = model_used
-        manifest["timestamp"] = timestamp
-        manifest["phase"] = "complete"
-        changelog_path, patch_path = _finalize_after_stage(
-            resolved_repo, backup_root, entry_dir, manifest
-        )
-        (entry_dir / "MANIFEST.json").write_text(
-            json.dumps(manifest, indent=2), encoding="utf-8"
-        )
-        return BackupRecord(
-            backup_id=str(manifest["backup_id"]),
-            backup_dir=str(entry_dir),
-            changelog_path=str(changelog_path),
-            patch_path=str(patch_path),
-            files=[str(item["path"]) for item in manifest_files],
+        return _complete_after_phase(
+            resolved_repo, backup_root, rel_files, summary, why, model_used, timestamp, backup_id
         )
 
-    # phase in ("before", "complete")
     backup_root.mkdir(parents=True, exist_ok=True)
     if backup_id is not None:
         entry_dir = _resolve_entry_dir(backup_root, backup_id)
@@ -600,9 +612,7 @@ def create_backup_record(
             resolved_repo, backup_root, entry_dir, manifest
         )
 
-    (entry_dir / "MANIFEST.json").write_text(
-        json.dumps(manifest, indent=2), encoding="utf-8"
-    )
+    (entry_dir / "MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return BackupRecord(
         backup_id=resolved_id,
         backup_dir=str(entry_dir),
@@ -610,6 +620,41 @@ def create_backup_record(
         patch_path=str(patch_path),
         files=rel_files,
     )
+
+
+def _apply_restore_entries(
+    resolved_repo: Path,
+    entry_dir: Path,
+    validated_entries: list[tuple[str, dict[str, object]]],
+    target_stage: str,
+) -> tuple[list[str], list[str]]:
+    restored_files: list[str] = []
+    removed_untracked_files: list[str] = []
+    for rel, item in validated_entries:
+        dest = resolved_repo / rel
+        if target_stage == "original":
+            if item.get("newly_added"):
+                if dest.is_file() or dest.is_symlink():
+                    dest.unlink()
+                    removed_untracked_files.append(rel)
+                continue
+            src = entry_dir / "original" / rel
+            if src.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(src.read_bytes())
+                restored_files.append(rel)
+        else:
+            src = entry_dir / "pre_cleanup" / rel
+            if src.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(src.read_bytes())
+                restored_files.append(rel)
+            elif item.get("existed_pre_cleanup") is False and (
+                dest.is_file() or dest.is_symlink()
+            ):
+                dest.unlink()
+                removed_untracked_files.append(rel)
+    return restored_files, removed_untracked_files
 
 
 def restore_backup(
@@ -638,8 +683,7 @@ def restore_backup(
     for item in raw_entries:
         if not isinstance(item, dict) or "path" not in item:
             raise ValueError("Invalid entry in MANIFEST.json")
-        rel = _resolve_repo_file(resolved_repo, str(item["path"]))
-        validated_entries.append((rel, item))
+        validated_entries.append((_resolve_repo_file(resolved_repo, str(item["path"])), item))
 
     safety_backup_id: str | None = None
     if safety_backup:
@@ -658,34 +702,9 @@ def restore_backup(
         )
         safety_backup_id = safety_rec.backup_id
 
-    restored_files: list[str] = []
-    removed_untracked_files: list[str] = []
-
-    for rel, item in validated_entries:
-        dest = resolved_repo / rel
-        if target_stage == "original":
-            if item.get("newly_added"):
-                if dest.is_file() or dest.is_symlink():
-                    dest.unlink()
-                    removed_untracked_files.append(rel)
-                continue
-            src = entry_dir / "original" / rel
-            if src.is_file():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(src.read_bytes())
-                restored_files.append(rel)
-        else:
-            src = entry_dir / "pre_cleanup" / rel
-            if src.is_file():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(src.read_bytes())
-                restored_files.append(rel)
-            elif item.get("existed_pre_cleanup") is False and (
-                dest.is_file() or dest.is_symlink()
-            ):
-                dest.unlink()
-                removed_untracked_files.append(rel)
-
+    restored_files, removed_untracked_files = _apply_restore_entries(
+        resolved_repo, entry_dir, validated_entries, target_stage
+    )
     return RestoreResult(
         backup_id=backup_id,
         restored_files=restored_files,

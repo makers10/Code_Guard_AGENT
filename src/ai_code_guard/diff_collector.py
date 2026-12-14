@@ -21,6 +21,40 @@ SKIP_DIRS = frozenset(
 )
 
 _MAX_SNIPPET_LEN = 200
+_MAX_HELPER_SCAN_BYTES = 1_048_576
+_CODE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".cs",
+        ".rb",
+        ".php",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hpp",
+        ".swift",
+        ".scala",
+        ".sh",
+        ".bash",
+        ".ps1",
+        ".sql",
+        ".lua",
+    }
+)
 
 _SYMBOL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
@@ -186,6 +220,45 @@ def _extract_path_from_diff_header(header_line: str) -> str:
     return rest
 
 
+def _is_code_file(rel_posix: str) -> bool:
+    """Return True if rel_posix has a recognized source-code file extension."""
+    return Path(rel_posix).suffix.lower() in _CODE_EXTENSIONS
+
+
+def _parse_chunk_header_line(
+    line: str,
+    status: str,
+    old_path: str | None,
+    new_path: str | None,
+) -> tuple[bool, str, str | None, str | None, bool]:
+    """Parse one pre-hunk git diff header line; returns (is_binary, status, old, new, in_hunk)."""
+    if line.startswith("Binary files ") or line == "GIT binary patch":
+        return True, status, old_path, new_path, False
+    if line.startswith("new file mode "):
+        return False, "A", old_path, new_path, False
+    if line.startswith("deleted file mode "):
+        return False, "D", old_path, new_path, False
+    if line.startswith("rename from "):
+        return False, "R", line[len("rename from ") :], new_path, False
+    if line.startswith("rename to "):
+        return False, "R", old_path, line[len("rename to ") :], False
+    if line.startswith("--- "):
+        raw_old = line[4:]
+        if raw_old == "/dev/null":
+            return False, "A", old_path, new_path, False
+        if raw_old.startswith("a/"):
+            return False, status, raw_old[2:], new_path, False
+    elif line.startswith("+++ "):
+        raw_new = line[4:]
+        if raw_new == "/dev/null":
+            return False, "D", old_path, new_path, False
+        if raw_new.startswith("b/"):
+            return False, status, old_path, raw_new[2:], False
+    elif line.startswith("@@ "):
+        return False, status, old_path, new_path, True
+    return False, status, old_path, new_path, False
+
+
 def _parse_single_diff_chunk(chunk: str) -> DiffFile | None:
     """Parse one `diff --git ...` chunk into a DiffFile, returning None for binary files."""
     lines = chunk.splitlines()
@@ -201,34 +274,12 @@ def _parse_single_diff_chunk(chunk: str) -> DiffFile | None:
 
     for line in lines[1:]:
         if not in_hunk:
-            if line.startswith("Binary files ") or line == "GIT binary patch":
+            is_binary, status, old_path, new_path, in_hunk = _parse_chunk_header_line(
+                line, status, old_path, new_path
+            )
+            if is_binary:
                 return None
-            if line.startswith("new file mode "):
-                status = "A"
-            elif line.startswith("deleted file mode "):
-                status = "D"
-            elif line.startswith("rename from "):
-                status = "R"
-                old_path = line[len("rename from ") :]
-            elif line.startswith("rename to "):
-                status = "R"
-                new_path = line[len("rename to ") :]
-            elif line.startswith("--- "):
-                raw_old = line[4:]
-                if raw_old == "/dev/null":
-                    status = "A"
-                elif raw_old.startswith("a/"):
-                    old_path = raw_old[2:]
-            elif line.startswith("+++ "):
-                raw_new = line[4:]
-                if raw_new == "/dev/null":
-                    status = "D"
-                elif raw_new.startswith("b/"):
-                    new_path = raw_new[2:]
-            elif line.startswith("@@ "):
-                in_hunk = True
             continue
-
         if line.startswith("@@ "):
             continue
         if line.startswith("+"):
@@ -382,9 +433,11 @@ def _extract_symbol_from_line(line: str) -> str | None:
 
 
 def _extract_added_symbols(diff_files: list[DiffFile]) -> dict[str, set[str]]:
-    """Map each newly added symbol name to the set of diff file paths where it was added."""
+    """Map each newly added symbol name in code files to the diff file paths where it was added."""
     symbols: dict[str, set[str]] = {}
     for diff_file in diff_files:
+        if not _is_code_file(diff_file.path):
+            continue
         for line in diff_file.added_lines:
             symbol = _extract_symbol_from_line(line)
             if symbol:
@@ -410,7 +463,15 @@ def _find_helper_matches(repo_path: Path, diff_files: list[DiffFile]) -> list[He
     seen: set[tuple[str, str, int]] = set()
 
     for rel in _walk_repo_files(repo_path):
-        content = _read_text_if_not_binary(repo_path / rel)
+        if not _is_code_file(rel):
+            continue
+        file_path = repo_path / rel
+        try:
+            if file_path.stat().st_size > _MAX_HELPER_SCAN_BYTES:
+                continue
+        except OSError:
+            continue
+        content = _read_text_if_not_binary(file_path)
         if content is None:
             continue
         for line_no, line in enumerate(content.splitlines(), start=1):
@@ -447,6 +508,41 @@ def _find_helper_matches(repo_path: Path, diff_files: list[DiffFile]) -> list[He
     return matches
 
 
+def _collect_head_git_diffs(
+    resolved_repo: Path,
+    target: str,
+    filter_paths: list[str] | None,
+) -> tuple[list[DiffFile], list[str]]:
+    """Collect tracked diffs and untracked working-tree files for a repo with HEAD."""
+    if target == "working":
+        diff_args = ["diff", "--no-color", "--relative", "-U3", "HEAD"]
+    elif target == "staged":
+        diff_args = ["diff", "--no-color", "--relative", "-U3", "--cached"]
+    else:
+        diff_args = ["diff", "--no-color", "--relative", "-U3", target]
+
+    if filter_paths is not None:
+        proc = _run_git(resolved_repo, [*diff_args, "--", *filter_paths]) if filter_paths else None
+    else:
+        proc = _run_git(resolved_repo, diff_args)
+
+    diff_files: list[DiffFile] = []
+    patch_sections: list[str] = []
+    if proc is not None and proc.returncode == 0 and proc.stdout:
+        parsed_git = _parse_git_diff(proc.stdout)
+        diff_files.extend(parsed_git)
+        patch_sections.extend(item.patch for item in parsed_git if item.patch)
+
+    if target == "working" and (filter_paths is None or len(filter_paths) > 0):
+        existing_paths = {df.path for df in diff_files}
+        for item in _collect_untracked_git_files(resolved_repo, filter_paths):
+            if item.path not in existing_paths:
+                diff_files.append(item)
+                if item.patch:
+                    patch_sections.append(item.patch)
+    return diff_files, patch_sections
+
+
 def collect_diff(
     repo_path: Path,
     target: str = "working",
@@ -459,41 +555,8 @@ def collect_diff(
     is_git_repo, has_head = _detect_git_state(resolved_repo)
     filter_paths = _normalize_rel_paths(resolved_repo, files) if files is not None else None
 
-    diff_files: list[DiffFile] = []
-    patch_sections: list[str] = []
-
     if is_git_repo and has_head:
-        if target == "working":
-            diff_args = ["diff", "--no-color", "--relative", "-U3", "HEAD"]
-        elif target == "staged":
-            diff_args = ["diff", "--no-color", "--relative", "-U3", "--cached"]
-        else:
-            diff_args = ["diff", "--no-color", "--relative", "-U3", target]
-
-        if filter_paths is not None:
-            if filter_paths:
-                diff_args.extend(["--", *filter_paths])
-                proc = _run_git(resolved_repo, diff_args)
-            else:
-                proc = None
-        else:
-            proc = _run_git(resolved_repo, diff_args)
-
-        if proc is not None and proc.returncode == 0 and proc.stdout:
-            parsed_git = _parse_git_diff(proc.stdout)
-            diff_files.extend(parsed_git)
-            for item in parsed_git:
-                if item.patch:
-                    patch_sections.append(item.patch)
-
-        if target == "working" and (filter_paths is None or len(filter_paths) > 0):
-            untracked = _collect_untracked_git_files(resolved_repo, filter_paths)
-            existing_paths = {df.path for df in diff_files}
-            for item in untracked:
-                if item.path not in existing_paths:
-                    diff_files.append(item)
-                    if item.patch:
-                        patch_sections.append(item.patch)
+        diff_files, patch_sections = _collect_head_git_diffs(resolved_repo, target, filter_paths)
     elif is_git_repo:
         diff_files = _collect_zero_commit_git_files(resolved_repo, target, filter_paths)
         patch_sections = [df.patch for df in diff_files if df.patch]
@@ -504,8 +567,6 @@ def collect_diff(
         patch_sections = [df.patch for df in diff_files if df.patch]
 
     helper_matches = _find_helper_matches(resolved_repo, diff_files)
-    raw_patch = "\n".join(patch_sections)
-
     return DiffBundle(
         repo_path=str(resolved_repo),
         target=target,
@@ -513,5 +574,5 @@ def collect_diff(
         has_head=has_head,
         files=diff_files,
         helper_matches=helper_matches,
-        raw_patch=raw_patch,
+        raw_patch="\n".join(patch_sections),
     )

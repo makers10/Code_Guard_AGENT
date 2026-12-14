@@ -28,27 +28,7 @@ def _add_common_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level CLI argument parser."""
-    parser = argparse.ArgumentParser(
-        prog="ai-code-guard",
-        description="Local diff/helper/check inspector, dual-stage backups, multi-model reviewer, and MCP server.",
-    )
-    parser.add_argument(
-        "--repo",
-        default=".",
-        help="Repository path (default: .)",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        default=False,
-        help="Emit machine-readable JSON output",
-    )
-
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    # inspect
+def _add_inspect_and_review_parsers(subparsers: argparse._SubParsersAction) -> None:
     p_inspect = subparsers.add_parser(
         "inspect",
         help="Collect diff, helper matches, complexity signals, and repo checks",
@@ -59,7 +39,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--no-checks", action="store_true", help="Skip repository test/lint checks")
     p_inspect.add_argument("--check-cmd", default=None, help="Explicit check command override")
 
-    # review
     p_review = subparsers.add_parser(
         "review",
         help="Run local inspection plus optional multi-model cross-check review",
@@ -76,7 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_review.add_argument("--no-checks", action="store_true", help="Skip repository checks")
     p_review.add_argument("--no-redact", action="store_true", help="Disable secret redaction in prompts")
 
-    # backup
+
+def _add_backup_and_restore_parsers(subparsers: argparse._SubParsersAction) -> None:
     p_backup = subparsers.add_parser(
         "backup",
         help="Create/complete a dual-stage backup entry or list existing backups",
@@ -97,12 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument("--backup-id", default=None, help="Explicit backup ID")
     p_backup.add_argument("--backup-dir", default=None, help="Custom backup root directory")
 
-    # backups (alias for backup --list)
     p_backups = subparsers.add_parser("backups", help="List existing backup records")
     _add_common_flags(p_backups)
     p_backups.add_argument("--backup-dir", default=None, help="Custom backup root directory")
 
-    # restore
     p_restore = subparsers.add_parser("restore", help="Restore files from a backup entry")
     _add_common_flags(p_restore)
     p_restore.add_argument("backup_id", nargs="?", default=None, help="Backup ID to restore")
@@ -117,7 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_restore.add_argument("--no-safety-backup", action="store_true", help="Skip creating a pre-restore safety backup")
     p_restore.add_argument("--backup-dir", default=None, help="Custom backup root directory")
 
-    # diff
+
+def _add_diff_and_mcp_parsers(subparsers: argparse._SubParsersAction) -> None:
     p_diff = subparsers.add_parser("diff", help="View unified diff or launch editor diff view")
     _add_common_flags(p_diff)
     p_diff.add_argument("--backup-id", default=None, help="Backup ID to diff")
@@ -139,10 +118,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--dry-run", action="store_true", help="Compute diff and command without launching editor")
     p_diff.add_argument("--backup-dir", default=None, help="Custom backup root directory")
 
-    # mcp
     p_mcp = subparsers.add_parser("mcp", help="Run the line-delimited JSON-RPC 2.0 MCP stdio server")
     p_mcp.add_argument("--repo", default=argparse.SUPPRESS, help="Default repository path")
 
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="ai-code-guard",
+        description="Local diff/helper/check inspector, dual-stage backups, multi-model reviewer, and MCP server.",
+    )
+    parser.add_argument("--repo", default=".", help="Repository path (default: .)")
+    parser.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON output")
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    _add_inspect_and_review_parsers(subparsers)
+    _add_backup_and_restore_parsers(subparsers)
+    _add_diff_and_mcp_parsers(subparsers)
     return parser
 
 
@@ -233,13 +225,69 @@ def _resolve_restore_backup_id(args: argparse.Namespace) -> str:
     return resolved.strip()
 
 
+def _cmd_backup(args: argparse.Namespace, repo: Path, as_json: bool) -> int:
+    backup_dir = Path(args.backup_dir) if args.backup_dir else None
+    if args.command == "backups" or args.list:
+        records = list_backups(repo, backup_dir=backup_dir)
+        _emit_json(records) if as_json else _print_backup_list_human(records)
+        return 0
+    if not args.summary or not args.why:
+        _safe_print(
+            "Error: --summary and --why are required when creating a backup.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.files is None and args.phase != "after":
+        _safe_print("Error: --files is required when creating a backup.", file=sys.stderr)
+        return 2
+    record = create_backup_record(
+        repo_path=repo,
+        files=args.files or [],
+        summary=args.summary,
+        why=args.why,
+        model_used=args.model_used,
+        phase=args.phase,
+        capture_git_head=not args.no_git_head,
+        backup_id=args.backup_id,
+        backup_dir=backup_dir,
+    )
+    if as_json:
+        _emit_json(asdict(record))
+    else:
+        _safe_print(f"Backup created: {record.backup_id}")
+        _safe_print(f"  dir: {record.backup_dir}")
+        _safe_print(f"  changelog: {record.changelog_path}")
+        _safe_print(f"  patch: {record.patch_path}")
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace, repo: Path, as_json: bool) -> int:
+    backup_id = _resolve_restore_backup_id(args)
+    backup_dir = Path(args.backup_dir) if args.backup_dir else None
+    result = restore_backup(
+        repo_path=repo,
+        backup_id=backup_id,
+        target_stage=args.target_stage,
+        safety_backup=not args.no_safety_backup,
+        backup_dir=backup_dir,
+    )
+    if as_json:
+        _emit_json(asdict(result))
+    else:
+        _safe_print(f"Restored backup: {result.backup_id}")
+        _safe_print(f"  restored files: {result.restored_files}")
+        _safe_print(f"  removed untracked files: {result.removed_untracked_files}")
+        if result.safety_backup_id:
+            _safe_print(f"  safety backup: {result.safety_backup_id}")
+    return 0
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     repo = Path(args.repo)
     as_json = bool(getattr(args, "json", False))
 
     if args.command == "mcp":
         return run_stdio_server(default_repo_path=repo)
-
     if args.command == "inspect":
         data = inspect_changes(
             repo_path=repo,
@@ -250,7 +298,6 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
         _emit_json(data) if as_json else _print_inspect_human(data)
         return 0
-
     if args.command == "review":
         result = cross_check_review(
             repo_path=repo,
@@ -263,66 +310,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         data = asdict(result)
         _emit_json(data) if as_json else _print_review_human(data)
         return 0
-
-    if args.command == "backups" or (args.command == "backup" and args.list):
-        backup_dir = Path(args.backup_dir) if args.backup_dir else None
-        records = list_backups(repo, backup_dir=backup_dir)
-        _emit_json(records) if as_json else _print_backup_list_human(records)
-        return 0
-
-    if args.command == "backup":
-        if not args.summary or not args.why:
-            _safe_print(
-                "Error: --summary and --why are required when creating a backup.",
-                file=sys.stderr,
-            )
-            return 2
-        if args.files is None and args.phase != "after":
-            _safe_print("Error: --files is required when creating a backup.", file=sys.stderr)
-            return 2
-        backup_dir = Path(args.backup_dir) if args.backup_dir else None
-        record = create_backup_record(
-            repo_path=repo,
-            files=args.files or [],
-            summary=args.summary,
-            why=args.why,
-            model_used=args.model_used,
-            phase=args.phase,
-            capture_git_head=not args.no_git_head,
-            backup_id=args.backup_id,
-            backup_dir=backup_dir,
-        )
-        data = asdict(record)
-        if as_json:
-            _emit_json(data)
-        else:
-            _safe_print(f"Backup created: {record.backup_id}")
-            _safe_print(f"  dir: {record.backup_dir}")
-            _safe_print(f"  changelog: {record.changelog_path}")
-            _safe_print(f"  patch: {record.patch_path}")
-        return 0
-
+    if args.command in ("backup", "backups"):
+        return _cmd_backup(args, repo, as_json)
     if args.command == "restore":
-        backup_id = _resolve_restore_backup_id(args)
-        backup_dir = Path(args.backup_dir) if args.backup_dir else None
-        result = restore_backup(
-            repo_path=repo,
-            backup_id=backup_id,
-            target_stage=args.target_stage,
-            safety_backup=not args.no_safety_backup,
-            backup_dir=backup_dir,
-        )
-        data = asdict(result)
-        if as_json:
-            _emit_json(data)
-        else:
-            _safe_print(f"Restored backup: {result.backup_id}")
-            _safe_print(f"  restored files: {result.restored_files}")
-            _safe_print(f"  removed untracked files: {result.removed_untracked_files}")
-            if result.safety_backup_id:
-                _safe_print(f"  safety backup: {result.safety_backup_id}")
-        return 0
-
+        return _cmd_restore(args, repo, as_json)
     if args.command == "diff":
         backup_dir = Path(args.backup_dir) if args.backup_dir else None
         data = run_diff_view(

@@ -415,11 +415,42 @@ class MCPServer:
         _reject_unknown_keys(args, spec.allowed_keys, name)
         return spec.handler(args, self.default_repo_path)
 
+    def _handle_tools_call(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return _jsonrpc_error(
+                req_id,
+                -32602,
+                "Invalid params: 'name' must be a non-empty string",
+            )
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            return _jsonrpc_result(
+                req_id,
+                _tool_response(
+                    {
+                        "error": "Tool 'arguments' must be a JSON object",
+                        "error_type": "TypeError",
+                    },
+                    is_error=True,
+                ),
+            )
+        try:
+            payload = self.call_tool(tool_name, arguments)
+            return _jsonrpc_result(req_id, _tool_response(payload, is_error=False))
+        except Exception as exc:
+            return _jsonrpc_result(
+                req_id,
+                _tool_response(
+                    {"error": str(exc), "error_type": type(exc).__name__},
+                    is_error=True,
+                ),
+            )
+
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 message, returning None for notifications."""
         if not isinstance(request, dict):
             return _jsonrpc_error(None, -32600, "Invalid Request: expected object")
-
         if "id" not in request:
             return None
 
@@ -427,7 +458,6 @@ class MCPServer:
         method = request.get("method")
         if not isinstance(method, str) or not method:
             return _jsonrpc_error(req_id, -32600, "Invalid Request: missing method")
-
         if method == "notifications/initialized" and req_id is None:
             return None
 
@@ -451,51 +481,15 @@ class MCPServer:
                 {
                     "protocolVersion": protocol_version,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {
-                        "name": "ai-code-guard",
-                        "version": __version__,
-                    },
+                    "serverInfo": {"name": "ai-code-guard", "version": __version__},
                 },
             )
-
         if method == "ping":
             return _jsonrpc_result(req_id, {})
-
         if method == "tools/list":
             return _jsonrpc_result(req_id, {"tools": self.list_tools()})
-
         if method == "tools/call":
-            tool_name = params.get("name")
-            if not isinstance(tool_name, str) or not tool_name.strip():
-                return _jsonrpc_error(
-                    req_id,
-                    -32602,
-                    "Invalid params: 'name' must be a non-empty string",
-                )
-            arguments = params.get("arguments")
-            if arguments is not None and not isinstance(arguments, dict):
-                return _jsonrpc_result(
-                    req_id,
-                    _tool_response(
-                        {
-                            "error": "Tool 'arguments' must be a JSON object",
-                            "error_type": "TypeError",
-                        },
-                        is_error=True,
-                    ),
-                )
-            try:
-                payload = self.call_tool(tool_name, arguments)
-                return _jsonrpc_result(req_id, _tool_response(payload, is_error=False))
-            except Exception as exc:
-                return _jsonrpc_result(
-                    req_id,
-                    _tool_response(
-                        {"error": str(exc), "error_type": type(exc).__name__},
-                        is_error=True,
-                    ),
-                )
-
+            return self._handle_tools_call(req_id, params)
         return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 
     def serve(

@@ -134,6 +134,46 @@ def _check_expectations(
     return failures
 
 
+def _init_fixture_repo(repo_dir: Path, original_dir: Path, edited_dir: Path) -> None:
+    shutil.copytree(original_dir, repo_dir, dirs_exist_ok=True)
+    _run_git(repo_dir, ["init"])
+    _run_git(repo_dir, ["config", "core.autocrlf", "false"])
+    _run_git(repo_dir, ["config", "user.email", "harness@example.com"])
+    _run_git(repo_dir, ["config", "user.name", "Harness Runner"])
+    _run_git(repo_dir, ["add", "-A"])
+    _run_git(repo_dir, ["commit", "-m", "baseline"])
+    shutil.copytree(edited_dir, repo_dir, dirs_exist_ok=True)
+
+
+def _run_backup_and_diff_check(
+    repo_dir: Path, case_name: str, changed_files: list[str]
+) -> tuple[str | None, bool, list[str]]:
+    if not changed_files:
+        return None, False, ["collect_diff detected no changed files after applying ai_edited/"]
+    backup_rec = create_backup_record(
+        repo_dir,
+        files=changed_files,
+        summary=f"Harness evaluation for {case_name}",
+        why="Automated harness verification",
+        model_used="harness",
+        phase="complete",
+    )
+    diff_views = show_backup_diff(
+        repo_dir,
+        backup_id=backup_rec.backup_id,
+        left_stage="original",
+        right_stage="after",
+        dry_run=True,
+    )
+    diff_viewed = (
+        len(diff_views) == len(changed_files)
+        and any(bool(dv.unified_diff.strip()) for dv in diff_views)
+        and all(not dv.launched for dv in diff_views)
+    )
+    issues = [] if diff_viewed else ["show_backup_diff(..., dry_run=True) did not produce expected diff"]
+    return backup_rec.backup_id, diff_viewed, issues
+
+
 def _evaluate_case(case_dir: Path, live: bool = False) -> CaseResult:
     """Materialize a fixture case in a temporary git repo and verify all expectations."""
     expected_path = case_dir / "expected.json"
@@ -141,7 +181,6 @@ def _evaluate_case(case_dir: Path, live: bool = False) -> CaseResult:
     edited_dir = case_dir / "ai_edited"
     expected = json.loads(expected_path.read_text(encoding="utf-8"))
     case_name = str(expected.get("name", case_dir.name))
-
     failures: list[str] = []
 
     with tempfile.TemporaryDirectory(
@@ -149,57 +188,21 @@ def _evaluate_case(case_dir: Path, live: bool = False) -> CaseResult:
         ignore_cleanup_errors=True,
     ) as tmpdir:
         repo_dir = Path(tmpdir)
-        shutil.copytree(original_dir, repo_dir, dirs_exist_ok=True)
-        _run_git(repo_dir, ["init"])
-        _run_git(repo_dir, ["config", "core.autocrlf", "false"])
-        _run_git(repo_dir, ["config", "user.email", "harness@example.com"])
-        _run_git(repo_dir, ["config", "user.name", "Harness Runner"])
-        _run_git(repo_dir, ["add", "-A"])
-        _run_git(repo_dir, ["commit", "-m", "baseline"])
-
-        shutil.copytree(edited_dir, repo_dir, dirs_exist_ok=True)
+        _init_fixture_repo(repo_dir, original_dir, edited_dir)
 
         bundle = collect_diff(repo_dir, target="working")
         signals = analyze_complexity(repo_dir, bundle.files)
         checks = run_repo_checks(repo_dir)
-
         if not checks:
             failures.append("No repository check commands were detected")
         checks_passed = bool(checks) and all(chk.passed for chk in checks)
 
         helper_symbols = sorted({match.symbol for match in bundle.helper_matches})
         complexity_flags = [flag for sig in signals for flag in sig.flags]
-
-        changed_files = [item.path for item in bundle.files]
-        if not changed_files:
-            failures.append("collect_diff detected no changed files after applying ai_edited/")
-            diff_viewed = False
-            backup_id: str | None = None
-        else:
-            backup_rec = create_backup_record(
-                repo_dir,
-                files=changed_files,
-                summary=f"Harness evaluation for {case_name}",
-                why="Automated harness verification",
-                model_used="harness",
-                phase="complete",
-            )
-            backup_id = backup_rec.backup_id
-            diff_views = show_backup_diff(
-                repo_dir,
-                backup_id=backup_id,
-                left_stage="original",
-                right_stage="after",
-                dry_run=True,
-            )
-            diff_viewed = (
-                len(diff_views) == len(changed_files)
-                and any(bool(dv.unified_diff.strip()) for dv in diff_views)
-                and all(not dv.launched for dv in diff_views)
-            )
-            if not diff_viewed:
-                failures.append("show_backup_diff(..., dry_run=True) did not produce expected diff")
-
+        backup_id, diff_viewed, bd_issues = _run_backup_and_diff_check(
+            repo_dir, case_name, [item.path for item in bundle.files]
+        )
+        failures.extend(bd_issues)
         failures.extend(
             _check_expectations(expected, checks_passed, helper_symbols, complexity_flags)
         )
@@ -207,9 +210,7 @@ def _evaluate_case(case_dir: Path, live: bool = False) -> CaseResult:
         live_mode: str | None = None
         if live:
             cc_result = cross_check_review(
-                repo_dir,
-                target="working",
-                context_notes=f"Evaluation harness case: {case_name}",
+                repo_dir, target="working", context_notes=f"Evaluation harness case: {case_name}"
             )
             live_mode = cc_result.mode
             if not cc_result.inspection:
@@ -222,10 +223,7 @@ def _evaluate_case(case_dir: Path, live: bool = False) -> CaseResult:
                 failures.append("Cannot test restore_backup without a backup_id")
             else:
                 restore_res = restore_backup(
-                    repo_dir,
-                    backup_id=backup_id,
-                    target_stage="original",
-                    safety_backup=True,
+                    repo_dir, backup_id=backup_id, target_stage="original", safety_backup=True
                 )
                 if restore_res.safety_backup_id is None:
                     failures.append("restore_backup did not create a safety backup")

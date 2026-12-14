@@ -271,6 +271,25 @@ class TestDiffCollector(unittest.TestCase):
             self.assertGreaterEqual(signals[0].max_nesting, 4)
             self.assertTrue(any(flag.startswith("deep_nesting") for flag in signals[0].flags))
 
+    def test_helper_search_ignores_markdown_and_docs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            (repo / "plan.md").write_text(
+                "```python\ndef helper_fn(x: int) -> int:\n    return x\n```\n",
+                encoding="utf-8",
+            )
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "initial")
+
+            (repo / "app.py").write_text(
+                "def helper_fn(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+            bundle = collect_diff(repo, target="working")
+            self.assertEqual(bundle.helper_matches, [])
+
 
 if __name__ == "__main__":
     unittest.main()

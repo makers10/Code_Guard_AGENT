@@ -67,12 +67,7 @@ def _format_section_lines(items: list[str], empty_label: str) -> str:
     return "\n".join(items) if items else f"- {empty_label}"
 
 
-def build_review_prompt(
-    inspection: dict,
-    context_notes: str = "",
-    do_redact: bool = False,
-) -> str:
-    """Build a structured review prompt enforcing Correctness, Complexity, and Verified OK."""
+def _format_inspection_lines(inspection: dict) -> tuple[list[str], list[str], list[str], list[str]]:
     file_lines = [
         f"- {f.get('path', '')} ({f.get('status', '?')})"
         for f in inspection.get("files", [])
@@ -101,6 +96,16 @@ def build_review_prompt(
         )
         for c in inspection.get("checks", [])
     ]
+    return file_lines, helper_lines, signal_lines, check_lines
+
+
+def build_review_prompt(
+    inspection: dict,
+    context_notes: str = "",
+    do_redact: bool = False,
+) -> str:
+    """Build a structured review prompt enforcing Correctness, Complexity, and Verified OK."""
+    file_lines, helper_lines, signal_lines, check_lines = _format_inspection_lines(inspection)
 
     raw_patch = str(inspection.get("raw_patch", "") or "")
     if do_redact:
@@ -161,6 +166,35 @@ def _parse_model_spec(spec: str) -> tuple[str, str | None]:
     return spec.strip(), None
 
 
+def _fan_out_providers(
+    parsed_specs: list[tuple[str, str | None]],
+    prompt: str,
+    dotenv_overrides: dict[str, str],
+) -> list[ProviderResponse]:
+    if len(parsed_specs) == 1:
+        provider, model_override = parsed_specs[0]
+        return [
+            call_provider(
+                provider,
+                prompt,
+                model=model_override,
+                env_overrides=dotenv_overrides,
+            )
+        ]
+    with ThreadPoolExecutor(max_workers=len(parsed_specs)) as pool:
+        return list(
+            pool.map(
+                lambda spec: call_provider(
+                    spec[0],
+                    prompt,
+                    model=spec[1],
+                    env_overrides=dotenv_overrides,
+                ),
+                parsed_specs,
+            )
+        )
+
+
 def cross_check_review(
     repo_path: Path,
     target: str = "working",
@@ -192,39 +226,15 @@ def cross_check_review(
         context_notes=context_notes,
         do_redact=do_redact,
     )
-
-    parsed_specs = [_parse_model_spec(item) for item in requested]
-    if len(parsed_specs) == 1:
-        provider, model_override = parsed_specs[0]
-        provider_results = [
-            call_provider(
-                provider,
-                prompt,
-                model=model_override,
-                env_overrides=dotenv_overrides,
-            )
-        ]
-    else:
-        with ThreadPoolExecutor(max_workers=len(parsed_specs)) as pool:
-            provider_results = list(
-                pool.map(
-                    lambda spec: call_provider(
-                        spec[0],
-                        prompt,
-                        model=spec[1],
-                        env_overrides=dotenv_overrides,
-                    ),
-                    parsed_specs,
-                )
-            )
-
-    any_ok = any(res.status == "ok" for res in provider_results)
-    mode = "multi-model" if any_ok else "local-only"
-    host_instructions = _LOCAL_ONLY_INSTRUCTIONS if mode == "local-only" else None
-
+    provider_results = _fan_out_providers(
+        [_parse_model_spec(item) for item in requested],
+        prompt,
+        dotenv_overrides,
+    )
+    mode = "multi-model" if any(res.status == "ok" for res in provider_results) else "local-only"
     return CrossCheckResult(
         inspection=inspection,
         provider_results=provider_results,
         mode=mode,
-        host_instructions=host_instructions,
+        host_instructions=_LOCAL_ONLY_INSTRUCTIONS if mode == "local-only" else None,
     )
