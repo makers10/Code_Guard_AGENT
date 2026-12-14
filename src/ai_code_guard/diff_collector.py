@@ -73,7 +73,16 @@ def _run_git(repo_path: Path, args: list[str]) -> subprocess.CompletedProcess[st
     """Run a git command in repo_path with UTF-8 decoding, returning None if git is unavailable."""
     try:
         return subprocess.run(
-            ["git", "-c", "core.quotePath=false", *args],
+            [
+                "git",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                *args,
+            ],
             cwd=repo_path,
             capture_output=True,
             text=True,
@@ -318,6 +327,8 @@ def _collect_zero_commit_git_files(
     filter_paths: list[str] | None,
 ) -> list[DiffFile]:
     """Collect changed/untracked files in a git repo with no HEAD commit."""
+    if filter_paths is not None and not filter_paths:
+        return []
     args = ["status", "--porcelain", "-z", "-uall"]
     if filter_paths:
         args.extend(["--", *filter_paths])
@@ -429,6 +440,8 @@ def collect_diff(
     files: list[str] | None = None,
 ) -> DiffBundle:
     """Collect diffs/files and matching existing repository helpers for repo_path."""
+    if target.startswith("-"):
+        raise ValueError(f"Invalid diff target: {target!r}")
     resolved_repo = Path(repo_path).resolve()
     is_git_repo, has_head = _detect_git_state(resolved_repo)
     filter_paths = _normalize_rel_paths(resolved_repo, files) if files is not None else None
@@ -441,8 +454,6 @@ def collect_diff(
             diff_args = ["diff", "--no-color", "-U3", "HEAD"]
         elif target == "staged":
             diff_args = ["diff", "--no-color", "-U3", "--cached"]
-        elif target.startswith("-"):
-            raise ValueError(f"Invalid diff target: {target!r}")
         else:
             diff_args = ["diff", "--no-color", "-U3", target]
 

@@ -161,6 +161,50 @@ class TestDiffCollector(unittest.TestCase):
                 )
             )
 
+    def test_zero_commit_empty_or_outside_files_filter_returns_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            (repo / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+
+            empty_bundle = collect_diff(repo, target="working", files=[])
+            self.assertEqual(empty_bundle.files, [])
+
+            outside_bundle = collect_diff(repo, target="working", files=["../outside.py"])
+            self.assertEqual(outside_bundle.files, [])
+
+    def test_git_diff_handles_noprefix_and_mnemonic_prefix_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            (repo / "utils.py").write_text(
+                "def slugify_text(v: str) -> str:\n    return v.lower()\n",
+                encoding="utf-8",
+            )
+            (repo / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "init")
+
+            (repo / "app.py").write_text(
+                "def slugify_text(v: str) -> str:\n    return v.strip()\n",
+                encoding="utf-8",
+            )
+
+            _run_git(repo, "config", "diff.noprefix", "true")
+            noprefix_bundle = collect_diff(repo, target="working")
+            self.assertEqual([f.path for f in noprefix_bundle.files], ["app.py"])
+            self.assertTrue(
+                any(m.symbol == "slugify_text" for m in noprefix_bundle.helper_matches)
+            )
+
+            _run_git(repo, "config", "diff.noprefix", "false")
+            _run_git(repo, "config", "diff.mnemonicPrefix", "true")
+            mnemonic_bundle = collect_diff(repo, target="working")
+            self.assertEqual([f.path for f in mnemonic_bundle.files], ["app.py"])
+            self.assertTrue(
+                any(m.symbol == "slugify_text" for m in mnemonic_bundle.helper_matches)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
