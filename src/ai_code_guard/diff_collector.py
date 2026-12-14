@@ -332,9 +332,18 @@ def _collect_zero_commit_git_files(
     args = ["status", "--porcelain", "-z", "-uall"]
     if filter_paths:
         args.extend(["--", *filter_paths])
+    else:
+        args.extend(["--", "."])
     proc = _run_git(repo_path, args)
     if proc is None or proc.returncode != 0:
         return _collect_files_directly(repo_path, filter_paths, status="A", is_untracked=True)
+
+    prefix_proc = _run_git(repo_path, ["rev-parse", "--show-prefix"])
+    prefix = (
+        prefix_proc.stdout.rstrip("\r\n")
+        if prefix_proc is not None and prefix_proc.returncode == 0
+        else ""
+    )
 
     collected: list[DiffFile] = []
     for entry in proc.stdout.split("\0"):
@@ -342,7 +351,11 @@ def _collect_zero_commit_git_files(
             continue
         xy = entry[:2]
         rel = entry[3:]
-        if _is_skipped_rel_path(rel):
+        if prefix:
+            if not rel.startswith(prefix):
+                continue
+            rel = rel[len(prefix) :]
+        if not rel or _is_skipped_rel_path(rel):
             continue
         if target == "staged" and xy[0] in (" ", "?"):
             continue
@@ -451,11 +464,11 @@ def collect_diff(
 
     if is_git_repo and has_head:
         if target == "working":
-            diff_args = ["diff", "--no-color", "-U3", "HEAD"]
+            diff_args = ["diff", "--no-color", "--relative", "-U3", "HEAD"]
         elif target == "staged":
-            diff_args = ["diff", "--no-color", "-U3", "--cached"]
+            diff_args = ["diff", "--no-color", "--relative", "-U3", "--cached"]
         else:
-            diff_args = ["diff", "--no-color", "-U3", target]
+            diff_args = ["diff", "--no-color", "--relative", "-U3", target]
 
         if filter_paths is not None:
             if filter_paths:

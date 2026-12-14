@@ -364,6 +364,32 @@ def _append_index(
         handle.write(row)
 
 
+def _build_git_head_or_new_entry(
+    resolved_repo: Path,
+    original_dir: Path,
+    rel: str,
+    existed_pre_cleanup: bool,
+    use_git_head: bool,
+) -> dict[str, object]:
+    """Snapshot HEAD bytes to original_dir if tracked, else return a newly_added entry."""
+    if use_git_head:
+        head_bytes = _read_git_head_bytes(resolved_repo, rel)
+        if head_bytes is not None:
+            _write_bytes(original_dir, rel, head_bytes)
+            return {
+                "path": rel,
+                "newly_added": False,
+                "original_source": "git_head",
+                "existed_pre_cleanup": existed_pre_cleanup,
+            }
+    return {
+        "path": rel,
+        "newly_added": True,
+        "original_source": "none",
+        "existed_pre_cleanup": existed_pre_cleanup,
+    }
+
+
 def _capture_before_stage(
     resolved_repo: Path,
     entry_dir: Path,
@@ -387,46 +413,35 @@ def _capture_before_stage(
             _write_bytes(pre_cleanup_dir, rel, working_bytes)
 
         if use_git_head:
-            head_bytes = _read_git_head_bytes(resolved_repo, rel)
-            if head_bytes is not None:
-                _write_bytes(original_dir, rel, head_bytes)
-                entries.append(
-                    {
-                        "path": rel,
-                        "newly_added": False,
-                        "original_source": "git_head",
-                        "existed_pre_cleanup": existed_pre_cleanup,
-                    }
+            entries.append(
+                _build_git_head_or_new_entry(
+                    resolved_repo,
+                    original_dir,
+                    rel,
+                    existed_pre_cleanup=existed_pre_cleanup,
+                    use_git_head=True,
                 )
-            else:
-                entries.append(
-                    {
-                        "path": rel,
-                        "newly_added": True,
-                        "original_source": "none",
-                        "existed_pre_cleanup": existed_pre_cleanup,
-                    }
-                )
+            )
+        elif working_bytes is not None:
+            _write_bytes(original_dir, rel, working_bytes)
+            entries.append(
+                {
+                    "path": rel,
+                    "newly_added": False,
+                    "original_source": "working",
+                    "existed_pre_cleanup": True,
+                }
+            )
         else:
-            if working_bytes is not None:
-                _write_bytes(original_dir, rel, working_bytes)
-                entries.append(
-                    {
-                        "path": rel,
-                        "newly_added": False,
-                        "original_source": "working",
-                        "existed_pre_cleanup": True,
-                    }
+            entries.append(
+                _build_git_head_or_new_entry(
+                    resolved_repo,
+                    original_dir,
+                    rel,
+                    existed_pre_cleanup=False,
+                    use_git_head=False,
                 )
-            else:
-                entries.append(
-                    {
-                        "path": rel,
-                        "newly_added": True,
-                        "original_source": "none",
-                        "existed_pre_cleanup": False,
-                    }
-                )
+            )
     return entries
 
 
@@ -515,15 +530,22 @@ def create_backup_record(
         manifest = _load_manifest(entry_dir)
         existing_paths = {str(item["path"]) for item in manifest.get("files", [])}  # type: ignore[union-attr]
         manifest_files: list[dict[str, object]] = list(manifest.get("files", []))  # type: ignore[arg-type]
-        for rel in rel_files:
-            if rel not in existing_paths:
+        missing_paths = [rel for rel in rel_files if rel not in existing_paths]
+        if missing_paths:
+            use_git_head = False
+            if manifest.get("capture_git_head"):
+                is_git_repo, has_head = _detect_git_state(resolved_repo)
+                use_git_head = is_git_repo and has_head
+            original_dir = entry_dir / "original"
+            for rel in missing_paths:
                 manifest_files.append(
-                    {
-                        "path": rel,
-                        "newly_added": True,
-                        "original_source": "none",
-                        "existed_pre_cleanup": False,
-                    }
+                    _build_git_head_or_new_entry(
+                        resolved_repo,
+                        original_dir,
+                        rel,
+                        existed_pre_cleanup=False,
+                        use_git_head=use_git_head,
+                    )
                 )
         manifest["files"] = manifest_files
         manifest["summary"] = summary

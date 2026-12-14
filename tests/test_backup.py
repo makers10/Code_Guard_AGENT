@@ -336,6 +336,59 @@ class TestBackup(unittest.TestCase):
             self.assertIn(b"-line2 = 2", patch_bytes)
             self.assertIn(b"+line2 = 99", patch_bytes)
 
+    def test_after_phase_snapshots_git_head_for_existing_tracked_file_omitted_from_before(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_git_repo(repo)
+            (repo / "tracked.py").write_text("head_v = 1\n", encoding="utf-8")
+            (repo / "other.py").write_text("other = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "initial")
+
+            (repo / "other.py").write_text("other = 2\n", encoding="utf-8")
+            rec_before = create_backup_record(
+                repo,
+                ["other.py"],
+                summary="Two-phase omitted tracked file",
+                why="Verify late-added tracked file restores to HEAD",
+                phase="before",
+            )
+
+            # Edit tracked.py after phase="before" and include it + a genuinely new file in phase="after".
+            (repo / "tracked.py").write_text("head_v = 99\n", encoding="utf-8")
+            (repo / "brand_new.py").write_text("fresh = True\n", encoding="utf-8")
+            rec_after = create_backup_record(
+                repo,
+                ["other.py", "tracked.py", "brand_new.py"],
+                summary="Two-phase omitted tracked file",
+                why="Verify late-added tracked file restores to HEAD",
+                phase="after",
+                backup_id=rec_before.backup_id,
+            )
+
+            entry_dir = Path(rec_after.backup_dir)
+            manifest = json.loads((entry_dir / "MANIFEST.json").read_text(encoding="utf-8"))
+            by_path = {entry["path"]: entry for entry in manifest["files"]}
+            self.assertFalse(by_path["tracked.py"]["newly_added"])
+            self.assertEqual(by_path["tracked.py"]["original_source"], "git_head")
+            self.assertTrue(by_path["brand_new.py"]["newly_added"])
+            self.assertEqual(by_path["brand_new.py"]["original_source"], "none")
+            self.assertEqual(
+                (entry_dir / "original" / "tracked.py").read_text(encoding="utf-8"),
+                "head_v = 1\n",
+            )
+
+            res = restore_backup(
+                repo, rec_after.backup_id, target_stage="original", safety_backup=False
+            )
+            self.assertTrue((repo / "tracked.py").exists())
+            self.assertEqual((repo / "tracked.py").read_text(encoding="utf-8"), "head_v = 1\n")
+            self.assertIn("tracked.py", res.restored_files)
+            self.assertFalse((repo / "brand_new.py").exists())
+            self.assertIn("brand_new.py", res.removed_untracked_files)
+
 
 if __name__ == "__main__":
     unittest.main()

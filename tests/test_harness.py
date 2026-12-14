@@ -1,4 +1,5 @@
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -42,10 +43,12 @@ class TestHarness(unittest.TestCase):
     def test_cli_runs_from_different_cwd_without_pythonpath(self):
         repo_root = Path(__file__).resolve().parent.parent
         script_path = repo_root / "harness" / "run_harness.py"
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         with tempfile.TemporaryDirectory() as tmpdir:
             proc = subprocess.run(
                 [sys.executable, str(script_path)],
                 cwd=tmpdir,
+                env=env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -69,7 +72,7 @@ class TestHarness(unittest.TestCase):
         fake_cc = CrossCheckResult(
             inspection={"files": ["pricing.py"]},
             provider_results=[],
-            mode="local_only",
+            mode="local-only",
             host_instructions="review locally",
         )
         with patch("harness.run_harness.cross_check_review", return_value=fake_cc) as mock_cc:
@@ -79,7 +82,7 @@ class TestHarness(unittest.TestCase):
         mock_cc.assert_called_once()
         self.assertEqual(len(results), 1)
         self.assertTrue(results[0].passed)
-        self.assertEqual(results[0].live_mode, "local_only")
+        self.assertEqual(results[0].live_mode, "local-only")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ai_code_guard.checks import analyze_complexity
 from ai_code_guard.diff_collector import collect_diff
 
 
@@ -204,6 +205,71 @@ class TestDiffCollector(unittest.TestCase):
             self.assertTrue(
                 any(m.symbol == "slugify_text" for m in mnemonic_bundle.helper_matches)
             )
+
+    def test_monorepo_subdirectory_scoping_committed_and_zero_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Zero-commit monorepo subdirectory
+            zero_root = Path(tmp) / "zero_monorepo"
+            zero_root.mkdir()
+            _init_git_repo(zero_root)
+            zero_app = zero_root / "packages" / "app"
+            zero_other = zero_root / "packages" / "other"
+            zero_app.mkdir(parents=True)
+            zero_other.mkdir(parents=True)
+            (zero_other / "outside.py").write_text("x = 1\n", encoding="utf-8")
+            (zero_app / "staged.py").write_text("def a():\n    return 1\n", encoding="utf-8")
+            (zero_app / "untracked.py").write_text("def b():\n    return 2\n", encoding="utf-8")
+            _run_git(zero_root, "add", "packages/app/staged.py", "packages/other/outside.py")
+
+            zero_bundle = collect_diff(zero_app, target="working")
+            self.assertTrue(zero_bundle.is_git_repo)
+            self.assertFalse(zero_bundle.has_head)
+            self.assertEqual(sorted(f.path for f in zero_bundle.files), ["staged.py", "untracked.py"])
+
+            zero_filtered = collect_diff(zero_app, target="working", files=["staged.py"])
+            self.assertEqual([f.path for f in zero_filtered.files], ["staged.py"])
+
+            # 2) Committed-HEAD monorepo subdirectory
+            monorepo = Path(tmp) / "monorepo"
+            monorepo.mkdir()
+            _init_git_repo(monorepo)
+            app_dir = monorepo / "packages" / "app"
+            other_dir = monorepo / "packages" / "other"
+            app_dir.mkdir(parents=True)
+            other_dir.mkdir(parents=True)
+
+            (other_dir / "other.py").write_text("OUT = 1\n", encoding="utf-8")
+            (app_dir / "utils.py").write_text(
+                "def slugify_text(v: str) -> str:\n    return v.lower()\n",
+                encoding="utf-8",
+            )
+            (app_dir / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+            _run_git(monorepo, "add", ".")
+            _run_git(monorepo, "commit", "-m", "initial monorepo")
+
+            # Modify both packages/other and packages/app
+            (other_dir / "other.py").write_text("OUT = 2\n", encoding="utf-8")
+            (app_dir / "app.py").write_text(
+                "def deep_nested(x: int) -> int:\n"
+                "    if x > 0:\n"
+                "        if x > 1:\n"
+                "            if x > 2:\n"
+                "                if x > 3:\n"
+                "                    return x\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
+
+            bundle = collect_diff(app_dir, target="working")
+            self.assertTrue(bundle.is_git_repo)
+            self.assertTrue(bundle.has_head)
+            self.assertEqual([f.path for f in bundle.files], ["app.py"])
+
+            signals = analyze_complexity(app_dir, bundle)
+            self.assertEqual(len(signals), 1)
+            self.assertEqual(signals[0].path, "app.py")
+            self.assertGreaterEqual(signals[0].max_nesting, 4)
+            self.assertTrue(any(flag.startswith("deep_nesting") for flag in signals[0].flags))
 
 
 if __name__ == "__main__":

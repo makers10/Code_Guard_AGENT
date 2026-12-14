@@ -30,7 +30,7 @@ Verify each changed file against:
 
 Deterministic thresholds surfaced by `ai_code_guard.checks`:
 - `max_function_lines > 50` — long function that should likely be split or simplified
-- `max_nesting > 4` — deep `if`/`for`/`try` nesting that benefits from early returns
+- `max_nesting >= 4` — deep `if`/`for`/`try` nesting that benefits from early returns
 - `max_params > 5` — over-parameterized signature
 - `duplicate_lines >= 4` — repeated block that should be a small helper or loop
 - `helper_matches` non-empty — newly added function/method closely matches an existing repo helper

@@ -34,10 +34,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
     (
         re.compile(
-            r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|SECRET|PASSWORD))"
-            r"\s*([:=])\s*(['\"])([^'\"\s]{4,})\3"
+            r"""(?i)(['"]?)\b([A-Z0-9_]*(?:API_?KEY|SECRET_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN|PRIVATE_?KEY|SECRET|PASSWORD))\b\1(\s*[:=]\s*)(['"])(?=\S)([^'"\r\n]{3,}[^\s'"])\4"""
         ),
-        r"\1\2\3[REDACTED]\3",
+        r"\1\2\1\3\4[REDACTED]\4",
     ),
     (
         re.compile(
@@ -95,7 +94,7 @@ def parse_env_file(env_path: Path) -> dict[str, str]:
     if not path.is_file():
         return {}
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return {}
 
@@ -321,7 +320,7 @@ def call_provider(
                 err_body = exc.read()
                 if err_body:
                     detail = err_body.decode("utf-8", errors="replace")
-            except (OSError, AttributeError, ValueError):
+            except (OSError, AttributeError, ValueError, http.client.HTTPException):
                 detail = ""
         msg = f"HTTP {exc.code} {exc.reason}".strip()
         if detail:

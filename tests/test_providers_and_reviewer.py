@@ -62,6 +62,15 @@ class TestLoadEnvFile(unittest.TestCase):
                 load_env_file(missing)
                 self.assertEqual(dict(os.environ), {})
 
+    def test_loads_utf8_bom_env_file_correctly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_bytes(b"\xef\xbb\xbfGEMINI_API_KEY=bom-key-1234\nOPENAI_API_KEY=sk-bom-5678\n")
+            with patch.dict(os.environ, {}, clear=True):
+                load_env_file(env_path)
+                self.assertEqual(os.environ.get("GEMINI_API_KEY"), "bom-key-1234")
+                self.assertEqual(os.environ.get("OPENAI_API_KEY"), "sk-bom-5678")
+
 
 class TestProviders(unittest.TestCase):
     def test_missing_key_skips_provider_without_network_call(self) -> None:
@@ -250,6 +259,25 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(res.status, "error")
         self.assertIn("IncompleteRead", res.error or "")
 
+    def test_httperror_read_raising_incomplete_read_returns_error_status(self) -> None:
+        broken_fp = MagicMock()
+        broken_fp.read.side_effect = http.client.IncompleteRead(b"partial-err")
+        http_err = urllib.error.HTTPError(
+            url="https://api.openai.com/v1/chat/completions",
+            code=502,
+            msg="Bad Gateway",
+            hdrs={},
+            fp=broken_fp,
+        )
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-valid-key-123456"}, clear=True):
+            with patch(
+                "ai_code_guard.providers.urllib.request.urlopen",
+                side_effect=http_err,
+            ):
+                res = call_provider("openai", "hello")
+        self.assertEqual(res.status, "error")
+        self.assertIn("502", res.error or "")
+
 
 class TestReviewer(unittest.TestCase):
     def test_redact_secrets_masks_common_patterns_without_breaking_code(self) -> None:
@@ -261,6 +289,8 @@ class TestReviewer(unittest.TestCase):
                 "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def",
                 "GITHUB_TOKEN=ghp_DummyGitHubToken1234567890",
                 'CUSTOM_API_KEY="my-secret-value-999"',
+                '{"password": "secret-value", "api_key": "my-key-1234"}',
+                'secret: "abcd1234"',
                 'key = os.environ.get("GEMINI_API_KEY")',
             ]
         )
@@ -271,6 +301,12 @@ class TestReviewer(unittest.TestCase):
         self.assertNotIn("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", cleaned)
         self.assertNotIn("ghp_DummyGitHubToken1234567890", cleaned)
         self.assertNotIn("my-secret-value-999", cleaned)
+        self.assertNotIn("secret-value", cleaned)
+        self.assertNotIn("my-key-1234", cleaned)
+        self.assertNotIn("abcd1234", cleaned)
+        self.assertIn('"password": "[REDACTED]"', cleaned)
+        self.assertIn('"api_key": "[REDACTED]"', cleaned)
+        self.assertIn('secret: "[REDACTED]"', cleaned)
         self.assertIn('key = os.environ.get("GEMINI_API_KEY")', cleaned)
 
     def test_build_review_prompt_enforces_required_sections(self) -> None:
