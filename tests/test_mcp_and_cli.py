@@ -684,6 +684,61 @@ class TestMcpAndCli(unittest.TestCase):
         )
         self.assertNotEqual(rc_conflict_id, 0)
 
+    def test_cli_human_output_handles_unicode_on_cp1252_stdout(self) -> None:
+        (self.repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.repo / "b.py").write_text(
+            "# Note — arrow → check ✓\nx = 2\n", encoding="utf-8"
+        )
+
+        # 1. Reconfigurable cp1252 TextIOWrapper (standard Windows redirected stdout)
+        raw_reconfig = io.BytesIO()
+        cp1252_stdout = io.TextIOWrapper(raw_reconfig, encoding="cp1252")
+        with contextlib.redirect_stdout(cp1252_stdout):
+            rc = main(
+                [
+                    "diff",
+                    "--repo",
+                    str(self.repo),
+                    "--left",
+                    "a.py",
+                    "--right",
+                    "b.py",
+                    "--dry-run",
+                ]
+            )
+        cp1252_stdout.flush()
+        self.assertEqual(rc, 0)
+        decoded_utf8 = raw_reconfig.getvalue().decode("utf-8")
+        self.assertIn("— arrow → check ✓", decoded_utf8)
+        cp1252_stdout.detach()
+
+        # 2. Non-reconfigurable cp1252 stream (fallback encoding with replacement)
+        class _NonReconfigurableCp1252(io.TextIOWrapper):
+            def reconfigure(self, *args: object, **kwargs: object) -> None:
+                raise io.UnsupportedOperation("reconfigure not supported")
+
+        raw_fallback = io.BytesIO()
+        locked_stdout = _NonReconfigurableCp1252(raw_fallback, encoding="cp1252")
+        with contextlib.redirect_stdout(locked_stdout):
+            rc2 = main(
+                [
+                    "diff",
+                    "--repo",
+                    str(self.repo),
+                    "--left",
+                    "a.py",
+                    "--right",
+                    "b.py",
+                    "--dry-run",
+                ]
+            )
+        locked_stdout.flush()
+        self.assertEqual(rc2, 0)
+        decoded_cp1252 = raw_fallback.getvalue().decode("cp1252")
+        self.assertIn("—", decoded_cp1252)
+        self.assertIn("?", decoded_cp1252)
+        locked_stdout.detach()
+
 
 if __name__ == "__main__":
     unittest.main()

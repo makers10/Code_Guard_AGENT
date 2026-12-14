@@ -7,10 +7,10 @@ import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from ai_code_guard.backup import create_backup_record, list_backups, restore_backup
-from ai_code_guard.mcp_server import run_diff_view, run_stdio_server
+from ai_code_guard.mcp_server import ensure_utf8_stream, run_diff_view, run_stdio_server
 from ai_code_guard.reviewer import cross_check_review, inspect_changes
 
 
@@ -158,57 +158,68 @@ def _parse_models_arg(raw_models: list[str] | None) -> list[str] | None:
     return parsed
 
 
+def _safe_print(text: str = "", *, end: str = "\n", file: TextIO | None = None) -> None:
+    """Write text to stream, replacing unencodable characters if stream is non-UTF-8."""
+    target = sys.stdout if file is None else file
+    try:
+        print(text, end=end, file=target)
+    except UnicodeEncodeError:
+        encoding = getattr(target, "encoding", None) or "ascii"
+        safe_text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe_text, end=end, file=target)
+
+
 def _emit_json(payload: Any) -> None:
-    print(json.dumps(payload, indent=2))
+    _safe_print(json.dumps(payload, indent=2))
 
 
 def _print_inspect_human(data: dict[str, Any]) -> None:
-    print(f"Repository: {data['repo_path']} (target: {data['target']})")
-    print(f"Changed files ({len(data['files'])}):")
+    _safe_print(f"Repository: {data['repo_path']} (target: {data['target']})")
+    _safe_print(f"Changed files ({len(data['files'])}):")
     for item in data["files"]:
-        print(f"  - [{item['status']}] {item['path']}")
-    print(f"Helper matches ({len(data['helper_matches'])}):")
+        _safe_print(f"  - [{item['status']}] {item['path']}")
+    _safe_print(f"Helper matches ({len(data['helper_matches'])}):")
     for match in data["helper_matches"]:
-        print(f"  - {match['symbol']} in {match['existing_file']}:{match['line']}")
-    print(f"Complexity signals ({len(data['complexity_signals'])}):")
+        _safe_print(f"  - {match['symbol']} in {match['existing_file']}:{match['line']}")
+    _safe_print(f"Complexity signals ({len(data['complexity_signals'])}):")
     for sig in data["complexity_signals"]:
         flags = ", ".join(sig["flags"]) if sig["flags"] else "ok"
-        print(f"  - {sig['path']}: delta={sig['line_delta']} flags=[{flags}]")
-    print(f"Checks ({len(data['checks'])}):")
+        _safe_print(f"  - {sig['path']}: delta={sig['line_delta']} flags=[{flags}]")
+    _safe_print(f"Checks ({len(data['checks'])}):")
     for chk in data["checks"]:
         status = "PASS" if chk["passed"] else "FAIL"
-        print(f"  - [{status}] {chk['command']} (exit={chk['exit_code']})")
+        _safe_print(f"  - [{status}] {chk['command']} (exit={chk['exit_code']})")
 
 
 def _print_review_human(data: dict[str, Any]) -> None:
-    print(f"Review mode: {data['mode']}")
+    _safe_print(f"Review mode: {data['mode']}")
     if data.get("host_instructions"):
-        print(f"Instructions: {data['host_instructions']}")
+        _safe_print(f"Instructions: {data['host_instructions']}")
     for res in data.get("provider_results", []):
-        print(f"\n[{res['provider']} / {res['model']}] status={res['status']}")
+        _safe_print(f"\n[{res['provider']} / {res['model']}] status={res['status']}")
         if res.get("error"):
-            print(f"Error: {res['error']}")
+            _safe_print(f"Error: {res['error']}")
         if res.get("content"):
-            print(res["content"])
+            _safe_print(res["content"])
 
 
 def _print_backup_list_human(records: list[dict[str, Any]]) -> None:
     if not records:
-        print("No backups found.")
+        _safe_print("No backups found.")
         return
     for rec in records:
-        print(f"{rec['backup_id']}  {rec['timestamp']}  [{rec['phase']}]  {rec['summary']}")
+        _safe_print(f"{rec['backup_id']}  {rec['timestamp']}  [{rec['phase']}]  {rec['summary']}")
 
 
 def _print_diff_human(data: dict[str, Any]) -> None:
     items = data["results"] if "results" in data else [data]
     for item in items:
         if item.get("launched"):
-            print(f"Launched {item['editor']}: {' '.join(item['command'])}")
+            _safe_print(f"Launched {item['editor']}: {' '.join(item['command'])}")
         if item.get("unified_diff"):
-            print(item["unified_diff"], end="" if item["unified_diff"].endswith("\n") else "\n")
+            _safe_print(item["unified_diff"], end="" if item["unified_diff"].endswith("\n") else "\n")
         else:
-            print(f"No differences: {item['left_path']} vs {item['right_path']}")
+            _safe_print(f"No differences: {item['left_path']} vs {item['right_path']}")
 
 
 def _resolve_restore_backup_id(args: argparse.Namespace) -> str:
@@ -261,10 +272,13 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "backup":
         if not args.summary or not args.why:
-            print("Error: --summary and --why are required when creating a backup.", file=sys.stderr)
+            _safe_print(
+                "Error: --summary and --why are required when creating a backup.",
+                file=sys.stderr,
+            )
             return 2
         if args.files is None and args.phase != "after":
-            print("Error: --files is required when creating a backup.", file=sys.stderr)
+            _safe_print("Error: --files is required when creating a backup.", file=sys.stderr)
             return 2
         backup_dir = Path(args.backup_dir) if args.backup_dir else None
         record = create_backup_record(
@@ -282,10 +296,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         if as_json:
             _emit_json(data)
         else:
-            print(f"Backup created: {record.backup_id}")
-            print(f"  dir: {record.backup_dir}")
-            print(f"  changelog: {record.changelog_path}")
-            print(f"  patch: {record.patch_path}")
+            _safe_print(f"Backup created: {record.backup_id}")
+            _safe_print(f"  dir: {record.backup_dir}")
+            _safe_print(f"  changelog: {record.changelog_path}")
+            _safe_print(f"  patch: {record.patch_path}")
         return 0
 
     if args.command == "restore":
@@ -302,11 +316,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         if as_json:
             _emit_json(data)
         else:
-            print(f"Restored backup: {result.backup_id}")
-            print(f"  restored files: {result.restored_files}")
-            print(f"  removed untracked files: {result.removed_untracked_files}")
+            _safe_print(f"Restored backup: {result.backup_id}")
+            _safe_print(f"  restored files: {result.restored_files}")
+            _safe_print(f"  removed untracked files: {result.removed_untracked_files}")
             if result.safety_backup_id:
-                print(f"  safety backup: {result.safety_backup_id}")
+                _safe_print(f"  safety backup: {result.safety_backup_id}")
         return 0
 
     if args.command == "diff":
@@ -325,12 +339,14 @@ def _dispatch(args: argparse.Namespace) -> int:
         _emit_json(data) if as_json else _print_diff_human(data)
         return 0
 
-    print(f"Unknown command: {args.command}", file=sys.stderr)
+    _safe_print(f"Unknown command: {args.command}", file=sys.stderr)
     return 2
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for ai-code-guard."""
+    ensure_utf8_stream(sys.stdout)
+    ensure_utf8_stream(sys.stderr)
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
@@ -340,5 +356,5 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _dispatch(args)
     except (ValueError, FileNotFoundError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", file=sys.stderr)
         return 1

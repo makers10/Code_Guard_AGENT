@@ -507,9 +507,9 @@ class MCPServer:
         in_stream = sys.stdin if stdin is None else stdin
         out_stream = sys.stdout if stdout is None else stdout
         if stdin is None:
-            _ensure_utf8_stream(in_stream)
+            ensure_utf8_stream(in_stream)
         if stdout is None:
-            _ensure_utf8_stream(out_stream)
+            ensure_utf8_stream(out_stream)
 
         for raw_line in in_stream:
             line = raw_line.strip()
@@ -545,7 +545,8 @@ class MCPServer:
         return 0
 
 
-def _ensure_utf8_stream(stream: TextIO) -> None:
+def ensure_utf8_stream(stream: TextIO) -> None:
+    """Reconfigure stream to UTF-8 with replacement error handling when supported."""
     reconfigure = getattr(stream, "reconfigure", None)
     if callable(reconfigure):
         try:
