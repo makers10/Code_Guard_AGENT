@@ -151,6 +151,7 @@ def _evaluate_case(case_dir: Path, live: bool = False) -> CaseResult:
         repo_dir = Path(tmpdir)
         shutil.copytree(original_dir, repo_dir, dirs_exist_ok=True)
         _run_git(repo_dir, ["init"])
+        _run_git(repo_dir, ["config", "core.autocrlf", "false"])
         _run_git(repo_dir, ["config", "user.email", "harness@example.com"])
         _run_git(repo_dir, ["config", "user.name", "Harness Runner"])
         _run_git(repo_dir, ["add", "-A"])
