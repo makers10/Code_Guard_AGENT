@@ -61,23 +61,44 @@ _TRY_NODES: tuple[type[ast.AST], ...] = (
     (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
 )
 
-_FUNC_PARAM_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*[A-Za-z_$][\w$]*\s*\(([^)]*)\)"),
-    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>"),
-    re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?[A-Za-z_][\w]*\s*\(([^)]*)\)"),
-    re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+[A-Za-z_][\w]*(?:<[^>]*>)?\s*\(([^)]*)\)"),
-    re.compile(
-        r"^\s*(?!(?:return|throw|else|case|new)\b)"
-        r"(?:(?:public|private|protected|internal|static|async|final|override|virtual|inline)\s+)*"
-        r"[A-Za-z_][\w<>\[\],\s]*\s+"
-        r"(?!(?:if|for|while|switch|catch|else|return|throw|new)\b)"
-        r"[A-Za-z_][\w]*\s*\(([^)]*)\)\s*(?:\{|$)"
+_PAREN_SIG_PATTERNS: tuple[tuple[re.Pattern[str], str | None], ...] = (
+    (
+        re.compile(
+            r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*[A-Za-z_$][\w$]*\s*(?:<[^>{}()]*>)?\s*\("
+        ),
+        r"^\s*(?::[^{\n]+)?(?:\{|$)",
     ),
-    re.compile(
-        r"^\s*(?:async\s+)?(?!(?:if|for|while|switch|catch|else|return|throw)\b)"
-        r"[A-Za-z_$][\w$]*\s*\(([^)]*)\)\s*(?::\s*[^{\n]+)?\{"
+    (
+        re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?[A-Za-z_][\w]*\s*\("),
+        None,
+    ),
+    (
+        re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+[A-Za-z_][\w]*\s*(?:<[^>{}()]*>)?\s*\("),
+        None,
+    ),
+    (
+        re.compile(
+            r"^\s*(?!(?:return|throw|else|case|new)\b)"
+            r"(?:(?:public|private|protected|internal|static|async|final|override|virtual|inline)\s+)*"
+            r"[A-Za-z_][\w<>\[\],\s]*\s+"
+            r"(?!(?:if|for|while|switch|catch|else|return|throw|new)\b)"
+            r"[A-Za-z_][\w]*\s*\("
+        ),
+        r"^\s*(?::[^{\n]+)?(?:\{|const\b|override\b|noexcept\b|$)",
+    ),
+    (
+        re.compile(
+            r"^\s*(?:async\s+)?(?!(?:if|for|while|switch|catch|else|return|throw|new)\b)"
+            r"[A-Za-z_$][\w$]*\s*\("
+        ),
+        r"^\s*(?::[^{\n]+)?\{",
     ),
 )
+
+_SINGLE_ARROW_PATTERN = re.compile(
+    r"(?:^|[=(\s,])(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>\s*(?:\{|$)"
+)
+_ARROW_REST_PATTERN = re.compile(r"^\s*(?::[^{\n]+)?=>\s*(?:\{|$)")
 
 
 @dataclass
@@ -266,19 +287,110 @@ def _count_param_list(raw_params: str) -> int:
     return count
 
 
-def _extract_generic_params(line: str) -> int | None:
-    """Return parameter count if line resembles a function signature, else None."""
-    for pattern in _FUNC_PARAM_PATTERNS:
-        match = pattern.match(line)
-        if match:
-            return _count_param_list(match.group(1))
+def _strip_comments_from_line(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    """Strip // and /* ... */ comments from a line while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_quote: str | None = None
+    escaped = False
+
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                out.append(" ")
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if in_quote is not None:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            out.append(" ")
+            i += 2
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+        out.append(ch)
+        i += 1
+
+    return "".join(out), in_block_comment
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, str] | None:
+    """Given text[open_idx] == '(', return (inside, rest_after_close) or None if unbalanced."""
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : idx], text[idx + 1 :]
+    return None
+
+
+def _extract_generic_params(code_line: str) -> int | None:
+    """Return parameter count if comment-stripped code_line resembles a function signature."""
+    for pattern, rest_pattern in _PAREN_SIG_PATTERNS:
+        match = pattern.match(code_line)
+        if not match:
+            continue
+        open_idx = match.end() - 1
+        extracted = _extract_balanced_parens(code_line, open_idx)
+        if extracted is None:
+            continue
+        inside, rest = extracted
+        if rest_pattern is None or re.match(rest_pattern, rest):
+            return _count_param_list(inside)
+
+    if "=>" in code_line:
+        if _SINGLE_ARROW_PATTERN.search(code_line):
+            return 1
+        for idx, ch in enumerate(code_line):
+            if ch == "(":
+                extracted = _extract_balanced_parens(code_line, idx)
+                if extracted is not None:
+                    inside, rest = extracted
+                    if _ARROW_REST_PATTERN.match(rest):
+                        return _count_param_list(inside)
     return None
 
 
 def _analyze_brace_code(lines: list[str]) -> tuple[int, int, int, bool]:
     """Analyze brace-delimited code returning (max_func_lines, max_nesting, max_params, saw_braces)."""
     brace_depth = 0
-    max_raw_depth = 0
+    max_outside_depth = 0
     max_func_lines = 0
     max_func_nesting = 0
     max_params = 0
@@ -288,27 +400,15 @@ def _analyze_brace_code(lines: list[str]) -> tuple[int, int, int, bool]:
     pending_func_start: int | None = None
 
     for line_no, line in enumerate(lines, start=1):
-        sig_params = _extract_generic_params(line)
+        code_line, in_block_comment = _strip_comments_from_line(line, in_block_comment)
+        sig_params = _extract_generic_params(code_line)
         if sig_params is not None:
             max_params = max(max_params, sig_params)
             pending_func_start = line_no
 
-        i = 0
-        n = len(line)
         in_quote: str | None = None
         escaped = False
-        while i < n:
-            ch = line[i]
-            nxt = line[i + 1] if i + 1 < n else ""
-
-            if in_block_comment:
-                if ch == "*" and nxt == "/":
-                    in_block_comment = False
-                    i += 2
-                    continue
-                i += 1
-                continue
-
+        for ch in code_line:
             if in_quote is not None:
                 if escaped:
                     escaped = False
@@ -316,24 +416,15 @@ def _analyze_brace_code(lines: list[str]) -> tuple[int, int, int, bool]:
                     escaped = True
                 elif ch == in_quote:
                     in_quote = None
-                i += 1
                 continue
 
-            if ch == "/" and nxt == "/":
-                break
-            if ch == "/" and nxt == "*":
-                in_block_comment = True
-                i += 2
-                continue
             if ch in ('"', "'", "`"):
                 in_quote = ch
-                i += 1
                 continue
 
             if ch == "{":
                 saw_braces = True
                 brace_depth += 1
-                max_raw_depth = max(max_raw_depth, brace_depth)
                 if pending_func_start is not None:
                     func_stack.append((pending_func_start, brace_depth, brace_depth))
                     pending_func_start = None
@@ -341,6 +432,8 @@ def _analyze_brace_code(lines: list[str]) -> tuple[int, int, int, bool]:
                     start_ln, body_depth, peak = func_stack[-1]
                     if brace_depth > peak:
                         func_stack[-1] = (start_ln, body_depth, brace_depth)
+                else:
+                    max_outside_depth = max(max_outside_depth, brace_depth)
             elif ch == ";":
                 pending_func_start = None
             elif ch == "}":
@@ -351,13 +444,12 @@ def _analyze_brace_code(lines: list[str]) -> tuple[int, int, int, bool]:
                     start_ln, body_depth, peak = func_stack.pop()
                     max_func_lines = max(max_func_lines, line_no - start_ln + 1)
                     max_func_nesting = max(max_func_nesting, peak - body_depth)
-            i += 1
 
     for start_ln, body_depth, peak in func_stack:
         max_func_lines = max(max_func_lines, len(lines) - start_ln + 1)
         max_func_nesting = max(max_func_nesting, peak - body_depth)
 
-    max_nesting = max_func_nesting if max_func_lines > 0 else max_raw_depth
+    max_nesting = max(max_func_nesting, max_outside_depth)
     return max_func_lines, max_nesting, max_params, saw_braces
 
 

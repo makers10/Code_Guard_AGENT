@@ -184,6 +184,65 @@ class TestChecks(unittest.TestCase):
             self.assertTrue(any("nesting" in flag for flag in sig.flags))
             self.assertTrue(any("duplicate" in flag for flag in sig.flags))
 
+    def test_brace_analyzer_ignores_block_comments_and_tracks_nested_callbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            comment_js = (
+                "/* function foo(a, b, c, d, e, f) { */\n"
+                "/*\n"
+                "function bar(a, b, c, d, e, f, g) {\n"
+                "  if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } }\n"
+                "}\n"
+                "*/\n"
+                "// function baz(a, b, c, d, e, f) {\n"
+                "if (ready) {\n"
+                "  run();\n"
+                "}\n"
+            )
+            (repo / "commented.js").write_text(comment_js, encoding="utf-8")
+
+            callback_ts = (
+                "function tinyHelper(cb: (x: number) => void) {\n"
+                "  cb(1);\n"
+                "}\n\n"
+                "items.forEach(x => {\n"
+                "  if (x > 0) {\n"
+                "    for (let i = 0; i < x; i++) {\n"
+                "      while (i > 0) {\n"
+                "        try {\n"
+                "          if (i % 2 === 0) {\n"
+                "            tinyHelper(() => {});\n"
+                "          }\n"
+                "        } catch (err) {\n"
+                "          console.error(err);\n"
+                "        }\n"
+                "        break;\n"
+                "      }\n"
+                "    }\n"
+                "  }\n"
+                "});\n"
+            )
+            (repo / "callbacks.ts").write_text(callback_ts, encoding="utf-8")
+
+            signals = analyze_complexity(
+                repo,
+                [
+                    DiffFile("commented.js", "M", [], [], "", False),
+                    DiffFile("callbacks.ts", "M", [], [], "", False),
+                ],
+            )
+            self.assertEqual(len(signals), 2)
+
+            commented_sig, callback_sig = signals
+            self.assertEqual(commented_sig.max_params, 0)
+            self.assertEqual(commented_sig.max_function_lines, 0)
+            self.assertEqual(commented_sig.max_nesting, 1)
+            self.assertEqual(commented_sig.flags, [])
+
+            self.assertEqual(callback_sig.max_params, 1)
+            self.assertGreaterEqual(callback_sig.max_nesting, 5)
+            self.assertTrue(any("nesting" in flag for flag in callback_sig.flags))
+
     def test_skips_deleted_binary_and_outside_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -223,7 +282,8 @@ class TestChecks(unittest.TestCase):
             self.assertEqual(len(results), 1)
             self.assertTrue(results[0].passed)
             self.assertEqual(results[0].exit_code, 0)
-            self.assertLessEqual(len(results[0].output), 4000)
+            self.assertEqual(len(results[0].output), 4000)
+            self.assertTrue(results[0].output.endswith("... [truncated]"))
 
     def test_auto_detects_unittest_and_npm_test(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
